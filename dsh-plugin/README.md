@@ -33,6 +33,8 @@ environment, which the patch's `!!js` expressions read on every boot:
 
 | Variable | Effect |
 |---|---|
+| `LFI_DSH_PRESET` | the agent preset (`standard`/`minimal`/`code`/`cordis`/custom) |
+| `LFI_DSH_PROVIDER` | the harness provider route (`deepseek-official`, `opencode-go`, etc.) |
 | `LFI_DSH_MODEL` | the `agent-default-model` row's model, verbatim |
 | `LFI_DSH_REASONING` | the DeepSeek adapter's `reasoningEffort` (`off`/`low`/`high`/`max`) |
 | `LFI_DSH_DENIED_TOOLS` | comma-separated tool names refused before dispatch |

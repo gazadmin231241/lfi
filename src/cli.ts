@@ -12,7 +12,14 @@ import {
   installDshProfile,
 } from "./dsh-profile.js";
 import { initializeProject } from "./init.js";
-import { localize, resolveLanguage, saveLanguage, t, type Language } from "./i18n.js";
+import {
+  loadLanguage,
+  localize,
+  resolveLanguage,
+  saveLanguage,
+  t,
+  type Language,
+} from "./i18n.js";
 import { pruneExpiredRunLogs } from "./logs.js";
 import { formatLogRuns, formatTaskLogSection, listLogRuns, readLatestTaskLog } from "./log-view.js";
 import { dryRun, runLfi } from "./runner.js";
@@ -197,10 +204,16 @@ const main = async (): Promise<number> => {
     }
   }
   const command = positional[0];
+  // Only a first-time `lfi init` asks for the language up front; an initialized
+  // project offers it as one entry in the project menu instead.
+  const alreadyInitialized = await access(join(cwd, ".lfi", "config.env")).then(
+    () => true,
+    () => false,
+  );
   const language = await resolveLanguage(
     option("--lang"),
     process.stdin.isTTY,
-    command === "init" && !has("--yes"),
+    command === "init" && !has("--yes") && !alreadyInitialized,
   );
   if (!command || command === "--help" || command === "-h") {
     printHelp(language);
@@ -229,16 +242,17 @@ const main = async (): Promise<number> => {
       yes: has("--yes"),
       advanced: has("--advanced"),
     });
-    console.log(t(language, result === "created"
-      ? "initialized"
-      : "updated"));
-    console.log(
-      localize(
-        language,
-        "Next: codex login, lfi skills install, lfi doctor, lfi run --dry-run",
-        "Далее: codex login, lfi skills install, lfi doctor, lfi run --dry-run",
-      ),
-    );
+    if (result === "created") {
+      const finalLanguage = (await loadLanguage()) ?? language;
+      console.log(t(finalLanguage, "initialized"));
+      console.log(
+        localize(
+          finalLanguage,
+          "Next: codex login, lfi skills install, lfi doctor, lfi run --dry-run",
+          "Далее: codex login, lfi skills install, lfi doctor, lfi run --dry-run",
+        ),
+      );
+    }
     return 0;
   }
   if (command === "doctor") return printDoctor(language);
@@ -357,9 +371,9 @@ const main = async (): Promise<number> => {
 
 main()
   .then((code) => {
-    process.exitCode = code;
+    process.exit(code);
   })
   .catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
+    process.exit(1);
   });

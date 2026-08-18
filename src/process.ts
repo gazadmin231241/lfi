@@ -100,6 +100,7 @@ export const runCommand = (
       }
       // Detach from pipes a grandchild may still hold, so nothing keeps the
       // event loop alive after the command has settled.
+      child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
       child.unref();
@@ -109,9 +110,11 @@ export const runCommand = (
     // "close" waits for those, so an aborted command settles on its own.
     function stop(): void {
       child.kill("SIGTERM");
+      finish(child.exitCode ?? 143);
       setTimeout(() => {
-        child.kill("SIGKILL");
-        finish(child.exitCode ?? 143);
+        if (child.exitCode === null) {
+          child.kill("SIGKILL");
+        }
       }, killGraceMs).unref();
     }
     if (options.signal?.aborted) stop();

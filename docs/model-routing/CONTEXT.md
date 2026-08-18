@@ -35,6 +35,12 @@ names. LFI preserves the user-configured value across execution and retries.
 Every binding carries its own; nothing forces the three tiers to agree.
 _Avoid_: Task reasoning, project reasoning
 
+**Agent preset**:
+A named configuration bundle for an agent defining its tool set, instructions,
+and execution mode. For `dsh`, canonical presets are `standard`, `minimal`,
+`code`, and `cordis`, as well as user-authored custom presets.
+_Avoid_: Agent mode, instruction profile, tool bundle
+
 **Integration model**:
 The project-configured model used for merge-conflict resolution and validation
 repair independently of task execution tiers. When not configured explicitly,

@@ -5,7 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { parseEnvConfig } from "../src/config.js";
-import { initializeProject } from "../src/init.js";
+import {
+  advancedSettingsOptions,
+  initializeProject,
+  projectMenuOptions,
+} from "../src/init.js";
 import {
   defaultMergePrompt,
   defaultReviewPrompt,
@@ -128,4 +132,81 @@ test("repeated init applies explicit configuration options", async () => {
   assert.equal(config.REASONING_EFFORT, "high");
   assert.equal(config.LOG_RETENTION_DAYS, 9);
   assert.equal(config.MAX_PARALLEL, 2);
+});
+
+test("the project menu lists every action in both languages", () => {
+  const ru = projectMenuOptions("ru");
+  assert.deepEqual(
+    ru.map((option) => option.value),
+    ["models", "language", "advanced", "exit"],
+  );
+  assert.deepEqual(
+    ru.map((option) => option.label),
+    [
+      "Сменить модели",
+      "Сменить язык",
+      "Расширенные настройки",
+      "Выход",
+    ],
+  );
+  assert.equal(ru[1]?.hint, "(ru)");
+
+  const en = projectMenuOptions("en");
+  assert.deepEqual(
+    en.map((option) => option.label),
+    [
+      "Change models",
+      "Change language",
+      "Advanced settings",
+      "Exit",
+    ],
+  );
+  assert.equal(en[1]?.hint, "(en)");
+});
+
+test("the advanced entry carries no hint", () => {
+  for (const language of ["ru", "en"] as const) {
+    const advanced = projectMenuOptions(language)[2];
+    assert.equal(advanced?.value, "advanced");
+    assert.equal(advanced?.hint, undefined);
+  }
+});
+
+test("advancedSettingsOptions lists all settings with hints in Russian and English", () => {
+  const config = {
+    ...parseEnvConfig(""),
+    BASE_BRANCH: "develop",
+    VALIDATE_COMMAND: "npm test",
+    WORKTREE_SETUP_COMMAND: "npm install",
+    MAX_PARALLEL: 4,
+    MAX_STAGES: 12,
+    IDLE_TIMEOUT_MINUTES: 15,
+    ISOLATION_PROVIDER: "local" as const,
+  };
+
+  const ru = advancedSettingsOptions(config, "ru");
+  assert.equal(ru.length, 8);
+  assert.deepEqual(
+    ru.map((o) => o.value),
+    [
+      "baseBranch",
+      "validateCommand",
+      "worktreeSetupCommand",
+      "maxParallel",
+      "maxStages",
+      "idleTimeout",
+      "isolationProvider",
+      "back",
+    ],
+  );
+  assert.equal(ru[0]?.label, "Основная ветка");
+  assert.equal(ru[0]?.hint, "[develop]");
+  assert.equal(ru[6]?.label, "Провайдер изоляции");
+  assert.equal(ru[6]?.hint, "[local]");
+  assert.equal(ru[7]?.label, "Назад");
+
+  const en = advancedSettingsOptions(config, "en");
+  assert.equal(en[0]?.label, "Base branch");
+  assert.equal(en[0]?.hint, "[develop]");
+  assert.equal(en[7]?.label, "Back");
 });

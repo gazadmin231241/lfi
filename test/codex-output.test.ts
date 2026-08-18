@@ -493,6 +493,7 @@ test("dsh provider carries its settings in the environment, not in flags", () =>
   // The harness reads its task from argv, so nothing is written to stdin.
   assert.equal(invocation.input, "");
   assert.deepEqual(invocation.environment, {
+    LFI_DSH_PRESET: "standard",
     LFI_DSH_REASONING: "max",
     LFI_DSH_PROVIDER: "deepseek-official",
     LFI_DSH_MODEL: "deepseek-v4-pro",
@@ -510,44 +511,55 @@ test("dsh provider carries its settings in the environment, not in flags", () =>
     excludedTools: [],
   });
   assert.deepEqual(withoutDenylist.environment, {
+    LFI_DSH_PRESET: "standard",
     LFI_DSH_REASONING: "low",
     LFI_DSH_PROVIDER: "deepseek-official",
     DSH_PERMISSION_MODE: "danger-full-access",
   });
 });
 
-test("a dsh model may name the harness route that bills it", () => {
-  assert.deepEqual(dshModelSelection("opencode-go/deepseek-v4-pro"), {
+test("a dsh model may name preset and harness route that bills it", () => {
+  assert.deepEqual(dshModelSelection("minimal/opencode-go/deepseek-v4-pro"), {
+    preset: "minimal",
     provider: "opencode-go",
     model: "deepseek-v4-pro",
   });
-  // A model id carrying its own slashes keeps every one past the first.
-  assert.deepEqual(dshModelSelection("opencode-go/vendor/model-9"), {
+  assert.deepEqual(dshModelSelection("opencode-go/deepseek-v4-pro"), {
+    preset: "standard",
+    provider: "opencode-go",
+    model: "deepseek-v4-pro",
+  });
+  // A model id carrying its own slashes keeps every one past the second.
+  assert.deepEqual(dshModelSelection("code/opencode-go/vendor/model-9"), {
+    preset: "code",
     provider: "opencode-go",
     model: "vendor/model-9",
   });
-  // Nothing to split: the native DeepSeek adapter serves it.
+  // Nothing to split: defaults to standard preset and native DeepSeek adapter.
   assert.deepEqual(dshModelSelection("deepseek-v4-pro"), {
+    preset: "standard",
     provider: defaultDshProvider,
     model: "deepseek-v4-pro",
   });
-  assert.deepEqual(dshModelSelection(""), { provider: defaultDshProvider });
-  assert.deepEqual(dshModelSelection(undefined), { provider: defaultDshProvider });
-  // A dangling separator is a model id, not a route with no model behind it.
-  assert.deepEqual(dshModelSelection("opencode-go/"), {
+  assert.deepEqual(dshModelSelection(""), {
+    preset: "standard",
     provider: defaultDshProvider,
-    model: "opencode-go/",
+  });
+  assert.deepEqual(dshModelSelection(undefined), {
+    preset: "standard",
+    provider: defaultDshProvider,
   });
 
   const invocation = buildAgentInvocation({
     agent: "dsh",
     cwd: "/worktree",
     gitDirectory: "/repository/.git",
-    model: "opencode-go/deepseek-v4-flash",
+    model: "minimal/opencode-go/deepseek-v4-flash",
     reasoning: "low",
     prompt: completionInstruction,
   });
   assert.deepEqual(invocation.environment, {
+    LFI_DSH_PRESET: "minimal",
     LFI_DSH_REASONING: "low",
     LFI_DSH_PROVIDER: "opencode-go",
     LFI_DSH_MODEL: "deepseek-v4-flash",

@@ -20,10 +20,14 @@ import {
 import { detectCommands } from "./detect.js";
 import { gitResult, localRepoInfo } from "./git.js";
 import { repoInfo } from "./github.js";
-import type { Language } from "./i18n.js";
+import { runArrowMenu } from "./arrow-menu.js";
+import { chooseLanguage, localize, saveLanguage, type Language } from "./i18n.js";
 import {
   applyBindingsToConfig,
+  checkHostAgentAvailability,
+  prefetchAgentModels,
   runModelBindingPicker,
+  type AgentModelCatalog,
   type ModelBindings,
 } from "./model-binding-picker.js";
 import {
@@ -165,18 +169,92 @@ const askRetention = async (language: Language): Promise<number> => {
   return Number.isFinite(value) && value >= 0 ? value : 3;
 };
 
-const askAdvanced = async (
+export interface AskAdvancedIo {
+  input?: NodeJS.ReadableStream | undefined;
+  output?: NodeJS.WritableStream | undefined;
+}
+
+/** Sentinel typed by the user to clear an optional value. */
+const CLEAR_INPUT = "-";
+/** Sentinel typed by the user to stop answering and keep the rest as is. */
+const STOP_INPUTS = ["q", "й"];
+
+export const askAdvanced = async (
   config: LfiConfig,
   language: Language,
+  io: AskAdvancedIo = {},
 ): Promise<LfiConfig> => {
-  const input = createInterface({ input: process.stdin, output: process.stdout });
+  const output = io.output ?? process.stdout;
+  const input = createInterface({ input: io.input ?? process.stdin, output });
   const label = (english: string, russian: string) =>
     language === "ru" ? russian : english;
-  const ask = async (name: string, current: string | number) =>
-    (await input.question(`${name} [${current || label("not set", "не определена")}] `)).trim() ||
-    String(current);
+  const say = (text: string) => output.write(`${text}\n`);
 
-  const baseBranch = await ask(label("Base branch", "Основная ветка"), config.BASE_BRANCH);
+  say(
+    label(
+      "Advanced settings — Enter keeps the current value, \"-\" clears it, \"q\" stops and keeps the rest.",
+      "Расширенные настройки — Enter оставляет текущее значение, «-» очищает, «q» прекращает опрос.",
+    ),
+  );
+
+  let stopped = false;
+  /** Returns undefined when the field is skipped or the survey is stopped. */
+  const ask = async (
+    name: string,
+    current: string | number,
+  ): Promise<string | undefined> => {
+    if (stopped) return undefined;
+    const shown = current === "" ? label("not set", "не определена") : String(current);
+    const answer = (await input.question(`${name} [${shown}] `)).trim();
+    if (STOP_INPUTS.includes(answer.toLowerCase())) {
+      stopped = true;
+      return undefined;
+    }
+    if (answer === "") return undefined;
+    return answer === CLEAR_INPUT ? "" : answer;
+  };
+
+  const askNumber = async (
+    name: string,
+    current: number,
+  ): Promise<number | undefined> => {
+    for (;;) {
+      const answer = await ask(name, current);
+      if (answer === undefined) return undefined;
+      const value = Number(answer);
+      if (Number.isFinite(value) && value >= 0) return value;
+      say(
+        label(
+          `"${answer}" is not a non-negative number.`,
+          `«${answer}» не является неотрицательным числом.`,
+        ),
+      );
+    }
+  };
+
+  const askIsolation = async (
+    current: LfiConfig["ISOLATION_PROVIDER"],
+  ): Promise<LfiConfig["ISOLATION_PROVIDER"] | undefined> => {
+    for (;;) {
+      const answer = await ask(
+        label("Isolation provider (local|none)", "Провайдер изоляции (local|none)"),
+        current,
+      );
+      if (answer === undefined) return undefined;
+      if (isIsolationProvider(answer)) return answer;
+      say(
+        label(
+          "Isolation provider must be local or none.",
+          "Провайдер изоляции должен иметь значение local или none.",
+        ),
+      );
+    }
+  };
+
+  const baseBranch = await ask(
+    label("Base branch", "Основная ветка"),
+    config.BASE_BRANCH,
+  );
   const validateCommand = await ask(
     label("Validation command", "Команда проверки"),
     config.VALIDATE_COMMAND,
@@ -185,45 +263,434 @@ const askAdvanced = async (
     label("Worktree setup command", "Команда подготовки worktree"),
     config.WORKTREE_SETUP_COMMAND,
   );
-  const maxParallel = Number(
-    await ask(label("Parallel workers", "Параллельных задач"), config.MAX_PARALLEL),
+  const maxParallel = await askNumber(
+    label("Parallel workers", "Параллельных задач"),
+    config.MAX_PARALLEL,
   );
-  const maxStages = Number(
-    await ask(label("Maximum stages", "Максимум этапов"), config.MAX_STAGES),
+  const maxStages = await askNumber(
+    label("Maximum stages", "Максимум этапов"),
+    config.MAX_STAGES,
   );
-  const idleTimeout = Number(
-    await ask(
-      label("Idle timeout (minutes)", "Тайм-аут бездействия (минуты)"),
-      config.IDLE_TIMEOUT_MINUTES,
-    ),
+  const idleTimeout = await askNumber(
+    label("Idle timeout (minutes)", "Тайм-аут бездействия (минуты)"),
+    config.IDLE_TIMEOUT_MINUTES,
   );
-  const isolationProvider = await ask(
-    label("Isolation provider", "Провайдер изоляции"),
-    config.ISOLATION_PROVIDER,
-  );
+  const isolationProvider = await askIsolation(config.ISOLATION_PROVIDER);
 
-  if (!isIsolationProvider(isolationProvider)) {
-    input.close();
-    throw new Error(
-      label(
-        "Isolation provider must be local or none.",
-        "Провайдер изоляции должен иметь значение local или none.",
+  input.close();
+  return {
+    ...config,
+    ...(baseBranch === undefined ? {} : { BASE_BRANCH: baseBranch }),
+    ...(validateCommand === undefined ? {} : { VALIDATE_COMMAND: validateCommand }),
+    ...(worktreeSetupCommand === undefined
+      ? {}
+      : { WORKTREE_SETUP_COMMAND: worktreeSetupCommand }),
+    ...(maxParallel === undefined ? {} : { MAX_PARALLEL: maxParallel }),
+    ...(maxStages === undefined ? {} : { MAX_STAGES: maxStages }),
+    ...(idleTimeout === undefined ? {} : { IDLE_TIMEOUT_MINUTES: idleTimeout }),
+    ...(isolationProvider === undefined
+      ? {}
+      : { ISOLATION_PROVIDER: isolationProvider }),
+  };
+};
+
+export type ProjectMenuAction =
+  | "models"
+  | "language"
+  | "advanced"
+  | "exit";
+
+interface ProjectMenuOptions {
+  cwd: string;
+  lfiRoot: string;
+  configPath: string;
+  language: Language;
+  retentionDays?: number;
+  advanced: boolean;
+}
+
+export const projectMenuOptions = (language: Language) => [
+  {
+    value: "models" as ProjectMenuAction,
+    label: localize(language, "Change models", "Сменить модели"),
+  },
+  {
+    value: "language" as ProjectMenuAction,
+    label: localize(language, "Change language", "Сменить язык"),
+    hint: `(${language})`,
+  },
+  {
+    value: "advanced" as ProjectMenuAction,
+    label: localize(language, "Advanced settings", "Расширенные настройки"),
+  },
+  {
+    value: "exit" as ProjectMenuAction,
+    label: localize(language, "Exit", "Выход"),
+  },
+];
+
+export type AdvancedSettingAction =
+  | "baseBranch"
+  | "validateCommand"
+  | "worktreeSetupCommand"
+  | "maxParallel"
+  | "maxStages"
+  | "idleTimeout"
+  | "isolationProvider"
+  | "back";
+
+export const advancedSettingsOptions = (
+  config: LfiConfig,
+  language: Language,
+) => {
+  const notSet = localize(language, "not set", "не определена");
+  return [
+    {
+      value: "baseBranch" as AdvancedSettingAction,
+      label: localize(language, "Base branch", "Основная ветка"),
+      hint: `[${config.BASE_BRANCH || notSet}]`,
+    },
+    {
+      value: "validateCommand" as AdvancedSettingAction,
+      label: localize(language, "Validation command", "Команда проверки"),
+      hint: `[${config.VALIDATE_COMMAND || notSet}]`,
+    },
+    {
+      value: "worktreeSetupCommand" as AdvancedSettingAction,
+      label: localize(
+        language,
+        "Worktree setup command",
+        "Команда подготовки worktree",
       ),
+      hint: `[${config.WORKTREE_SETUP_COMMAND || notSet}]`,
+    },
+    {
+      value: "maxParallel" as AdvancedSettingAction,
+      label: localize(language, "Parallel workers", "Параллельных задач"),
+      hint: `[${config.MAX_PARALLEL}]`,
+    },
+    {
+      value: "maxStages" as AdvancedSettingAction,
+      label: localize(language, "Maximum stages", "Максимум этапов"),
+      hint: `[${config.MAX_STAGES}]`,
+    },
+    {
+      value: "idleTimeout" as AdvancedSettingAction,
+      label: localize(
+        language,
+        "Idle timeout (minutes)",
+        "Тайм-аут бездействия (минуты)",
+      ),
+      hint: `[${config.IDLE_TIMEOUT_MINUTES}]`,
+    },
+    {
+      value: "isolationProvider" as AdvancedSettingAction,
+      label: localize(language, "Isolation provider", "Провайдер изоляции"),
+      hint: `[${config.ISOLATION_PROVIDER}]`,
+    },
+    {
+      value: "back" as AdvancedSettingAction,
+      label: localize(language, "Back", "Назад"),
+    },
+  ];
+};
+
+interface RunAdvancedSettingsMenuOptions {
+  config: LfiConfig;
+  configPath: string;
+  language: Language;
+  io?: AskAdvancedIo | undefined;
+}
+
+const promptField = async (
+  promptTitle: string,
+  current: string | number,
+  language: Language,
+  io: AskAdvancedIo = {},
+): Promise<string | undefined> => {
+  const output = io.output ?? process.stdout;
+  const input = createInterface({ input: io.input ?? process.stdin, output });
+  const notSet = localize(language, "not set", "не определена");
+  const shown = current === "" ? notSet : String(current);
+  output.write(
+    `${localize(
+      language,
+      'Enter keeps the current value, "-" clears.',
+      'Enter оставляет текущее значение, «-» очищает.',
+    )}\n`,
+  );
+  const answer = (await input.question(`${promptTitle} [${shown}] `)).trim();
+  input.close();
+  if (answer === "") return undefined;
+  return answer === CLEAR_INPUT ? "" : answer;
+};
+
+const promptNumberField = async (
+  promptTitle: string,
+  current: number,
+  language: Language,
+  io: AskAdvancedIo = {},
+): Promise<number | undefined> => {
+  const output = io.output ?? process.stdout;
+  for (;;) {
+    const answer = await promptField(promptTitle, current, language, io);
+    if (answer === undefined) return undefined;
+    const value = Number(answer);
+    if (Number.isFinite(value) && value >= 0 && Number.isInteger(value)) {
+      return value;
+    }
+    output.write(
+      `${localize(
+        language,
+        `"${answer}" is not a valid non-negative integer.`,
+        `«${answer}» не является неотрицательным целым числом.`,
+      )}\n`,
     );
   }
+};
 
-  const result: LfiConfig = {
-    ...config,
-    BASE_BRANCH: baseBranch,
-    VALIDATE_COMMAND: validateCommand,
-    WORKTREE_SETUP_COMMAND: worktreeSetupCommand,
-    MAX_PARALLEL: maxParallel,
-    MAX_STAGES: maxStages,
-    IDLE_TIMEOUT_MINUTES: idleTimeout,
-    ISOLATION_PROVIDER: isolationProvider,
-  };
-  input.close();
-  return result;
+export const runAdvancedSettingsMenu = async (
+  options: RunAdvancedSettingsMenuOptions,
+): Promise<LfiConfig> => {
+  let config = options.config;
+  const { configPath, language, io } = options;
+
+  let cursor = 0;
+  for (;;) {
+    const action = await runArrowMenu<AdvancedSettingAction>({
+      title: localize(
+        language,
+        "Advanced settings (Enter to change, Esc to return)",
+        "Расширенные настройки (Enter — изменить, Esc — назад)",
+      ),
+      options: advancedSettingsOptions(config, language),
+      initialCursor: cursor,
+      ...(io?.input ? { input: io.input as any } : {}),
+      ...(io?.output ? { output: io.output as any } : {}),
+    });
+
+    if (action === null || action === "back") {
+      break;
+    }
+
+    if (action === "baseBranch") {
+      cursor = 0;
+      const next = await promptField(
+        localize(language, "Base branch", "Основная ветка"),
+        config.BASE_BRANCH,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.BASE_BRANCH) {
+        config = { ...config, BASE_BRANCH: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "validateCommand") {
+      cursor = 1;
+      const next = await promptField(
+        localize(language, "Validation command", "Команда проверки"),
+        config.VALIDATE_COMMAND,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.VALIDATE_COMMAND) {
+        config = { ...config, VALIDATE_COMMAND: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "worktreeSetupCommand") {
+      cursor = 2;
+      const next = await promptField(
+        localize(
+          language,
+          "Worktree setup command",
+          "Команда подготовки worktree",
+        ),
+        config.WORKTREE_SETUP_COMMAND,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.WORKTREE_SETUP_COMMAND) {
+        config = { ...config, WORKTREE_SETUP_COMMAND: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "maxParallel") {
+      cursor = 3;
+      const next = await promptNumberField(
+        localize(language, "Parallel workers", "Параллельных задач"),
+        config.MAX_PARALLEL,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.MAX_PARALLEL) {
+        config = { ...config, MAX_PARALLEL: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "maxStages") {
+      cursor = 4;
+      const next = await promptNumberField(
+        localize(language, "Maximum stages", "Максимум этапов"),
+        config.MAX_STAGES,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.MAX_STAGES) {
+        config = { ...config, MAX_STAGES: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "idleTimeout") {
+      cursor = 5;
+      const next = await promptNumberField(
+        localize(
+          language,
+          "Idle timeout (minutes)",
+          "Тайм-аут бездействия (минуты)",
+        ),
+        config.IDLE_TIMEOUT_MINUTES,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.IDLE_TIMEOUT_MINUTES) {
+        config = { ...config, IDLE_TIMEOUT_MINUTES: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "isolationProvider") {
+      cursor = 6;
+      const provider = await runArrowMenu<LfiConfig["ISOLATION_PROVIDER"] | "back">({
+        title: localize(
+          language,
+          "Select isolation provider (Enter to select, Esc to return)",
+          "Выберите провайдер изоляции (Enter — выбрать, Esc — назад)",
+        ),
+        options: [
+          {
+            value: "local",
+            label: "local",
+            hint: localize(
+              language,
+              "(sandbox worktree with host toolchain)",
+              "(песочница в worktree с системным окружением)",
+            ),
+          },
+          {
+            value: "none",
+            label: "none",
+            hint: localize(
+              language,
+              "(no boundary confinement)",
+              "(без изоляции)",
+            ),
+          },
+          {
+            value: "back",
+            label: localize(language, "Back", "Назад"),
+          },
+        ],
+        initialCursor: config.ISOLATION_PROVIDER === "none" ? 1 : 0,
+        ...(io?.input ? { input: io.input as any } : {}),
+        ...(io?.output ? { output: io.output as any } : {}),
+      });
+      if (provider !== null && provider !== "back" && provider !== config.ISOLATION_PROVIDER) {
+        config = { ...config, ISOLATION_PROVIDER: provider };
+        await updateConfig(configPath, config, language);
+      }
+    }
+  }
+
+  return config;
+};
+
+/**
+ * Entry screen for an already initialized project: pick what to change instead
+ * of being dropped straight into the model picker.
+ */
+const runProjectMenu = async (options: ProjectMenuOptions): Promise<void> => {
+  let language = options.language;
+  let config = await loadConfig(options.configPath);
+  if (options.retentionDays !== undefined) {
+    config = { ...config, LOG_RETENTION_DAYS: options.retentionDays };
+    await updateConfig(options.configPath, config, language);
+  }
+  if (options.advanced) {
+    config = await askAdvanced(config, language);
+    await updateConfig(options.configPath, config, language);
+  }
+
+  // Warm the model catalogs while the user reads the menu, then reuse the same
+  // result for every visit to the model picker in this session.
+  const abortController = new AbortController();
+  try {
+    const availability = await checkHostAgentAvailability();
+    let catalog: Promise<AgentModelCatalog> = prefetchAgentModels({
+      availability,
+      language,
+      signal: abortController.signal,
+    });
+
+    for (;;) {
+      const action = await runArrowMenu<ProjectMenuAction>({
+        title: localize(
+          language,
+          "LFI is already initialized. What do you want to do? (Enter to select, Esc to exit)",
+          "LFI уже инициализирован. Что нужно сделать? (Enter — выбрать, Esc — выход)",
+        ),
+        options: projectMenuOptions(language),
+      });
+      if (action === null || action === "exit") break;
+
+      if (action === "models") {
+        const chosen = await runModelBindingPicker({
+          initialBindings: {
+            DEFAULT: config.DEFAULT_MODEL,
+            light: config.LIGHT_MODEL,
+            standard: config.STANDARD_MODEL,
+            deep: config.DEEP_MODEL,
+            merger: config.MERGER_MODEL,
+            reviewer: config.REVIEWER_MODEL,
+          },
+          language,
+          availability,
+          preloadedModels: catalog,
+        });
+        if (chosen !== null) {
+          config = applyBindingsToConfig(config, chosen);
+          await updateConfig(options.configPath, config, language);
+          console.log(localize(language, "Models saved.", "Модели сохранены."));
+        }
+        continue;
+      }
+
+      if (action === "language") {
+        const next = await chooseLanguage(language);
+        if (next !== language) {
+          language = next;
+          await saveLanguage(language);
+          await updateConfig(options.configPath, config, language);
+          catalog = prefetchAgentModels({
+            availability,
+            language,
+            signal: abortController.signal,
+          });
+        }
+        console.log(localize(language, `Language: ${language}`, `Язык: ${language}`));
+        continue;
+      }
+
+      if (action === "advanced") {
+        config = await runAdvancedSettingsMenu({
+          config,
+          configPath: options.configPath,
+          language,
+        });
+        continue;
+      }
+    }
+  } finally {
+    abortController.abort();
+  }
+
+  await reconcileConfig(options.configPath, language);
+  await writeDefaultPromptTemplates(options.lfiRoot, language);
+  await configureLocalTracker(options.cwd, language);
 };
 
 export const initializeProject = async (
@@ -232,36 +699,18 @@ export const initializeProject = async (
   const lfiRoot = join(options.cwd, ".lfi");
   const configPath = join(lfiRoot, "config.env");
   if (await exists(configPath)) {
-    const showPicker = process.stdin.isTTY && !options.yes && options.model === undefined;
-    if (showPicker) {
-      const existing = await loadConfig(configPath);
-      const initialBindings: Partial<ModelBindings> = {
-        DEFAULT: existing.DEFAULT_MODEL,
-        light: existing.LIGHT_MODEL,
-        standard: existing.STANDARD_MODEL,
-        deep: existing.DEEP_MODEL,
-        merger: existing.MERGER_MODEL,
-        reviewer: existing.REVIEWER_MODEL,
-      };
-      const chosen = await runModelBindingPicker({
-        initialBindings,
+    const showMenu = process.stdin.isTTY && !options.yes && options.model === undefined;
+    if (showMenu) {
+      await runProjectMenu({
+        cwd: options.cwd,
+        lfiRoot,
+        configPath,
         language: options.language,
+        ...(options.retentionDays === undefined
+          ? {}
+          : { retentionDays: options.retentionDays }),
+        advanced: options.advanced === true,
       });
-      if (chosen === null) {
-        return "exists";
-      }
-      let config = applyBindingsToConfig(existing, chosen);
-      if (options.retentionDays !== undefined) {
-        config.LOG_RETENTION_DAYS = options.retentionDays;
-      }
-      if (options.advanced) {
-        config = await askAdvanced(config, options.language);
-      }
-      await updateConfig(configPath, config, options.language);
-      await Promise.all([
-        writeDefaultPromptTemplates(lfiRoot, options.language),
-      ]);
-      await configureLocalTracker(options.cwd, options.language);
       return "exists";
     }
 

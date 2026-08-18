@@ -196,30 +196,44 @@ export const dshReasoningEffort = (reasoning: ReasoningEffort): string =>
 /** The harness route LFI selects when a model names none of its own. */
 export const defaultDshProvider = "deepseek-official";
 
+export const defaultDshPreset = "standard";
+
 export interface DshModelSelection {
+  preset: string;
   provider: string;
   model?: string;
 }
 
 /**
- * Split a configured dsh model into the harness provider route and the model id
- * the route serves. The harness selects a model as a `{provider, model}` pair,
- * and its own model ids carry no slash, so a leading `route/` segment is the
- * unambiguous way to address a route other than the native DeepSeek API — for
- * example `opencode-go/deepseek-v4-pro`, which bills through an OpenCode Zen
- * subscription instead of a DeepSeek key. Everything after the first slash is
- * the model id, passed through verbatim.
+ * Split a configured dsh model into preset, harness provider route, and model id.
+ * Supports:
+ * - `<preset>/<route>/<model>` (e.g. `minimal/opencode-go/deepseek-v4-pro`)
+ * - `<route>/<model>` (e.g. `opencode-go/deepseek-v4-pro`, defaults to `standard` preset)
+ * - `<model>` (e.g. `deepseek-v4-pro`, defaults to `standard` preset and `deepseek-official` route)
  */
 export const dshModelSelection = (model?: string): DshModelSelection => {
   const trimmed = model?.trim();
-  if (!trimmed) return { provider: defaultDshProvider };
-  const separator = trimmed.indexOf("/");
-  if (separator <= 0 || separator === trimmed.length - 1) {
-    return { provider: defaultDshProvider, model: trimmed };
+  if (!trimmed) return { preset: defaultDshPreset, provider: defaultDshProvider };
+  const parts = trimmed.split("/").filter(Boolean);
+  const [first, second, ...rest] = parts;
+  if (first && second && rest.length > 0) {
+    return {
+      preset: first,
+      provider: second,
+      model: rest.join("/"),
+    };
+  }
+  if (first && second) {
+    return {
+      preset: defaultDshPreset,
+      provider: first,
+      model: second,
+    };
   }
   return {
-    provider: trimmed.slice(0, separator),
-    model: trimmed.slice(separator + 1),
+    preset: defaultDshPreset,
+    provider: defaultDshProvider,
+    model: trimmed,
   };
 };
 
@@ -340,6 +354,7 @@ export const buildAgentInvocation = (
       args: ["--profile", dshProfileName, options.prompt],
       input: "",
       environment: {
+        ...(selection.preset ? { LFI_DSH_PRESET: selection.preset } : {}),
         LFI_DSH_REASONING: dshReasoningEffort(options.reasoning),
         LFI_DSH_PROVIDER: selection.provider,
         ...(selection.model ? { LFI_DSH_MODEL: selection.model } : {}),

@@ -9,23 +9,44 @@ import { runCommand } from "../src/process.js";
 const cliPath = join(process.cwd(), "src", "cli.ts");
 const tsxPath = join(process.cwd(), "node_modules", ".bin", "tsx");
 
-test("removed GitHub tracker commands are unknown in both languages", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "lfi-removed-commands-"));
-
-  for (const [language, expected] of [
-    ["en", "Unknown command"],
-    ["ru", "Неизвестная команда"],
+test("init command outputs onboarding next steps only when project is newly created", async () => {
+  for (const [language, createdTitle, nextPrefix] of [
+    ["en", "LFI initialized.", "Next:"],
+    ["ru", "LFI инициализирован.", "Далее:"],
   ] as const) {
-    for (const command of [["migrate", "local"], ["sync"]]) {
-      const result = await runCommand(
-        tsxPath,
-        [cliPath, "--lang", language, ...command],
-        { cwd, env: { ...process.env, XDG_CONFIG_HOME: cwd } },
-      );
+    const cwd = await mkdtemp(join(tmpdir(), "lfi-cli-init-"));
+    await runCommand("git", ["init", "-b", "main"], { cwd });
 
-      assert.equal(result.exitCode, 1);
-      assert.match(result.stderr, new RegExp(`${expected}: ${command[0]}`, "u"));
-      assert.doesNotMatch(result.stderr, /configuration|конфигурац|GitHub/iu);
-    }
+    const initialRun = await runCommand(
+      tsxPath,
+      [cliPath, "--lang", language, "init", "--yes"],
+      { cwd, env: { ...process.env, XDG_CONFIG_HOME: cwd } },
+    );
+
+    assert.equal(initialRun.exitCode, 0, `initialRun stderr: ${initialRun.stderr}`);
+    assert.match(initialRun.stdout, new RegExp(createdTitle, "u"));
+    assert.match(initialRun.stdout, new RegExp(`^${nextPrefix} codex login`, "mu"));
+
+    const subsequentRun = await runCommand(
+      tsxPath,
+      [cliPath, "--lang", language, "init", "--yes"],
+      { cwd, env: { ...process.env, XDG_CONFIG_HOME: cwd } },
+    );
+
+    assert.equal(subsequentRun.exitCode, 0, `subsequentRun stderr: ${subsequentRun.stderr}`);
+    assert.equal(subsequentRun.stdout.trim(), "");
   }
 });
+
+test("CLI terminates with exit code on completion", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "lfi-cli-exit-"));
+  await runCommand("git", ["init", "-b", "main"], { cwd });
+
+  const result = await runCommand(
+    tsxPath,
+    [cliPath, "--version"],
+    { cwd, env: { ...process.env, XDG_CONFIG_HOME: cwd } },
+  );
+  assert.equal(result.exitCode, 0);
+});
+

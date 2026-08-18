@@ -10,10 +10,120 @@ import {
   type LfiConfig,
   type ReasoningEffort,
 } from "./config.js";
+import { fuzzyFilter } from "./fuzzy.js";
 import { type Language, localize } from "./i18n.js";
 import { runCommand, type CommandOptions, type CommandResult } from "./process.js";
 
-export const DEFAULT_PI_MODELS_TIMEOUT_MS = 5_000;
+export const DEFAULT_PI_MODELS_TIMEOUT_MS = 20_000;
+export const DEFAULT_OPENCODE_MODELS_TIMEOUT_MS = 10_000;
+
+export const parseOpenCodeModelList = (output: string): string[] => {
+  const clean = output.replace(/\u001b\[[0-9;]*[a-zA-Z]/gu, "");
+  const lines = clean.split(/\r?\n/);
+  const models: string[] = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("opencode-go/")) {
+      models.push(line.slice("opencode-go/".length));
+    }
+  }
+  return Array.from(new Set(models));
+};
+
+export interface FetchOpenCodeModelsOptions {
+  timeoutMs?: number | undefined;
+  runner?: (
+    (
+      command: string,
+      args: readonly string[],
+      options?: CommandOptions,
+    ) => Promise<CommandResult>
+  ) | undefined;
+  language?: Language | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export interface FetchOpenCodeModelsResult {
+  ok: boolean;
+  models: string[];
+  error?: string;
+}
+
+export const fetchOpenCodeModels = async (
+  options: FetchOpenCodeModelsOptions = {},
+): Promise<FetchOpenCodeModelsResult> => {
+  const runner = options.runner ?? runCommand;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_OPENCODE_MODELS_TIMEOUT_MS;
+  const language = options.language ?? "en";
+
+  try {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = options.signal
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : timeoutSignal;
+    const result = await runner("opencode", ["models"], {
+      signal: combinedSignal,
+    });
+
+    if (combinedSignal.aborted) {
+      return {
+        ok: false,
+        models: [],
+        error: localize(
+          language,
+          "opencode models timed out; enter model manually.",
+          "Превышен тайм-аут opencode models; введите модель вручную.",
+        ),
+      };
+    }
+
+    if (result.exitCode !== 0) {
+      return {
+        ok: false,
+        models: [],
+        error: localize(
+          language,
+          `opencode models exited with code ${result.exitCode}; enter model manually.`,
+          `Команда opencode models завершилась с кодом ${result.exitCode}; введите модель вручную.`,
+        ),
+      };
+    }
+
+    const models = parseOpenCodeModelList(result.stdout);
+    return {
+      ok: true,
+      models,
+    };
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      ("name" in err || "code" in err) &&
+      ((err as { name?: string }).name === "AbortError" ||
+        (err as { code?: string }).code === "ABORT_ERR")
+    ) {
+      return {
+        ok: false,
+        models: [],
+        error: localize(
+          language,
+          "opencode models timed out; enter model manually.",
+          "Превышен тайм-аут opencode models; введите модель вручную.",
+        ),
+      };
+    }
+    return {
+      ok: false,
+      models: [],
+      error: localize(
+        language,
+        "opencode CLI is not found on host; enter model manually.",
+        "CLI opencode не найден на хосте; введите модель вручную.",
+      ),
+    };
+  }
+};
 
 export const parsePiModelList = (output: string): string[] => {
   const clean = output.replace(/\u001b\[[0-9;]*[a-zA-Z]/gu, "");
@@ -59,6 +169,7 @@ export interface FetchPiModelsOptions {
     ) => Promise<CommandResult>
   ) | undefined;
   language?: Language | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 export interface FetchPiModelsResult {
@@ -75,18 +186,16 @@ export const fetchPiModels = async (
   const language = options.language ?? "en";
 
   try {
-    const abortController = new AbortController();
-    const timer = setTimeout(() => abortController.abort(), timeoutMs);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = options.signal
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : timeoutSignal;
     let result: CommandResult;
-    try {
-      result = await runner("pi", ["--list-models"], {
-        signal: abortController.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+    result = await runner("pi", ["--list-models"], {
+      signal: combinedSignal,
+    });
 
-    if (abortController.signal.aborted) {
+    if (combinedSignal.aborted) {
       return {
         ok: false,
         models: [],
@@ -127,8 +236,14 @@ export const fetchPiModels = async (
       ok: true,
       models,
     };
-  } catch (err: any) {
-    if (err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      ("name" in err || "code" in err) &&
+      ((err as { name?: string }).name === "AbortError" ||
+        (err as { code?: string }).code === "ABORT_ERR")
+    ) {
       return {
         ok: false,
         models: [],
@@ -151,6 +266,60 @@ export const fetchPiModels = async (
   }
 };
 
+export interface AgentModelCatalog {
+  models: Partial<Record<AgentProvider, readonly string[]>> & {
+    opencodeGo?: readonly string[];
+  };
+  errors: Partial<Record<AgentProvider, string>> & {
+    opencodeGo?: string;
+  };
+}
+
+export interface PrefetchModelsOptions extends FetchPiModelsOptions {
+  availability?: Partial<Record<AgentProvider, boolean>> | undefined;
+}
+
+/**
+ * Loads every model catalog an installed CLI can enumerate (pi and opencode).
+ * Other providers fall back to their curated lists.
+ * Never rejects — a failed provider surfaces as an entry in `errors`.
+ */
+export const prefetchAgentModels = async (
+  options: PrefetchModelsOptions = {},
+): Promise<AgentModelCatalog> => {
+  const availability = options.availability;
+  const catalog: AgentModelCatalog = { models: {}, errors: {} };
+
+  const tasks: Promise<void>[] = [];
+
+  if (!availability || availability.pi !== false) {
+    tasks.push((async () => {
+      const { availability: _ignored, ...fetchOptions } = options;
+      const result = await fetchPiModels(fetchOptions);
+      catalog.models.pi = result.models;
+      if (!result.ok && result.error) catalog.errors.pi = result.error;
+    })());
+  }
+
+  if (!availability || availability.dsh !== false) {
+    tasks.push((async () => {
+      const result = await fetchOpenCodeModels({
+        runner: options.runner,
+        language: options.language,
+        signal: options.signal,
+      });
+      if (result.ok && result.models.length > 0) {
+        catalog.models.opencodeGo = result.models;
+      } else if (!result.ok && result.error) {
+        catalog.errors.opencodeGo = result.error;
+      }
+    })());
+  }
+
+  await Promise.all(tasks);
+  return catalog;
+};
+
 export type BindingKey =
   | "DEFAULT"
   | "light"
@@ -171,14 +340,15 @@ export const BINDING_KEYS: readonly BindingKey[] = [
 export type ModelBindings = Record<BindingKey, string>;
 
 export interface ResolvedBinding {
-  inheritedFrom: BindingKey | null;
+  // "task" marks a binding that follows whatever model the task itself runs on.
+  inheritedFrom: BindingKey | "task" | null;
   resolved: string;
 }
 
 export const resolveBindingInheritance = (
   bindings: ModelBindings,
   key: BindingKey,
-  _language: Language = "en",
+  language: Language = "en",
 ): ResolvedBinding => {
   const explicit = bindings[key];
   if (explicit) {
@@ -189,18 +359,54 @@ export const resolveBindingInheritance = (
     return { inheritedFrom: null, resolved: "codex::medium" };
   }
 
-  if (key === "light" || key === "standard" || key === "deep") {
-    const parent = resolveBindingInheritance(bindings, "DEFAULT", _language);
-    return { inheritedFrom: "DEFAULT", resolved: parent.resolved };
+  if (key === "reviewer") {
+    return {
+      inheritedFrom: "task",
+      resolved: localize(language, "same as task worker", "та же, что у задачи"),
+    };
   }
 
-  // merger and reviewer inherit from standard
-  const standardExplicit = bindings.standard;
-  if (standardExplicit) {
-    return { inheritedFrom: "standard", resolved: standardExplicit };
+  if (key === "merger") {
+    const standardExplicit = bindings.standard;
+    if (standardExplicit) {
+      return { inheritedFrom: "standard", resolved: standardExplicit };
+    }
+    const parent = resolveBindingInheritance(bindings, "DEFAULT", language);
+    return { inheritedFrom: "standard", resolved: parent.resolved };
   }
-  const parent = resolveBindingInheritance(bindings, "DEFAULT", _language);
-  return { inheritedFrom: "standard", resolved: parent.resolved };
+
+  // light, standard, deep inherit from DEFAULT
+  const parent = resolveBindingInheritance(bindings, "DEFAULT", language);
+  return { inheritedFrom: "DEFAULT", resolved: parent.resolved };
+};
+
+export const getInheritOptionLabel = (
+  key: BindingKey,
+  bindings: ModelBindings,
+  language: Language,
+): string => {
+  if (key === "reviewer") {
+    return localize(
+      language,
+      "— Same model as task (review runs on the task's model) —",
+      "— Та же модель, что у задачи (ревью на модели задачи) —",
+    );
+  }
+  if (key === "merger") {
+    const parentKey = bindings.standard ? "standard" : "DEFAULT";
+    const parentModel = resolveBindingInheritance(bindings, parentKey, language).resolved;
+    return localize(
+      language,
+      `— Same as ${parentKey} (${parentModel}) —`,
+      `— Как в ${parentKey} (${parentModel}) —`,
+    );
+  }
+  const defaultModel = resolveBindingInheritance(bindings, "DEFAULT", language).resolved;
+  return localize(
+    language,
+    `— Base DEFAULT (${defaultModel}) —`,
+    `— Базовая DEFAULT (${defaultModel}) —`,
+  );
 };
 
 export const formatBindingLine = (
@@ -213,14 +419,54 @@ export const formatBindingLine = (
   const paddedKey = key.padEnd(10, " ");
   const resolved = resolveBindingInheritance(bindings, key, language);
   if (resolved.inheritedFrom) {
-    const inheritLabel = localize(
-      language,
-      `inherits ${resolved.inheritedFrom}`,
-      `наследует ${resolved.inheritedFrom}`,
-    );
+    const inheritLabel = resolved.inheritedFrom === "task"
+      ? localize(language, "same as task model", "модель задачи")
+      : localize(
+          language,
+          `inherits ${resolved.inheritedFrom}`,
+          `наследует ${resolved.inheritedFrom}`,
+        );
     return `${prefix}${paddedKey}(${inheritLabel}) ${resolved.resolved}`;
   }
   return `${prefix}${paddedKey}${resolved.resolved}`;
+};
+
+export const DSH_PRESETS: readonly string[] = [
+  "standard",
+  "minimal",
+  "code",
+  "cordis",
+] as const;
+
+export const formatDshPresetHint = (preset: string, language: Language): string => {
+  switch (preset) {
+    case "standard":
+      return localize(
+        language,
+        "full agent: bash, fs, web, skills, subagents",
+        "полный агент: bash, файлы, веб, скиллы, субагенты",
+      );
+    case "minimal":
+      return localize(
+        language,
+        "bash + str_replace_editor, no skills",
+        "bash + str_replace_editor, без скиллов",
+      );
+    case "code":
+      return localize(
+        language,
+        "Code Mode: multi-step TypeScript scripts",
+        "Code Mode: TypeScript-скрипты для действий",
+      );
+    case "cordis":
+      return localize(
+        language,
+        "preset authoring & self-modification",
+        "создание и редактирование пресетов",
+      );
+    default:
+      return "";
+  }
 };
 
 export const DSH_ROUTES: readonly string[] = [
@@ -231,13 +477,30 @@ export const DSH_ROUTES: readonly string[] = [
 export const getCuratedRoutes = (agent: AgentProvider): readonly string[] =>
   agent === "dsh" ? DSH_ROUTES : [];
 
+/**
+ * Fallback catalogs for CLIs that cannot enumerate their own models
+ * (neither `codex` nor `claude` has a list command). Aliases are listed
+ * alongside full ids because they keep pointing at the current release.
+ */
 const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
-  codex: ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"],
+  codex: [
+    "gpt-5.6-luna",
+    "gpt-5.6-terra",
+    "gpt-5.6-sol",
+    "gpt-5.5",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.3-codex-spark",
+  ],
   claude: [
-    "claude-3-7-sonnet",
-    "claude-3-5-sonnet",
-    "claude-3-5-haiku",
-    "claude-3-opus",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5",
+    "claude-haiku-4-5-20251001",
+    "opus",
+    "sonnet",
+    "fable",
+    "haiku",
   ],
   pi: [],
   dsh: [],
@@ -245,19 +508,28 @@ const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
 
 const dshCuratedModelsByRoute: Record<string, readonly string[]> = {
   "deepseek-official": ["deepseek-v4-pro", "deepseek-v4-flash"],
-  "opencode-go": ["deepseek-v4-pro", "deepseek-v4-flash"],
+  "opencode-go": [
+    "deepseek-v4-pro",
+    "deepseek-v4-flash",
+    "glm-5.1",
+    "kimi-k3",
+    "qwen3.7-max",
+  ],
 };
 
 export const getCuratedModels = (
   agent: AgentProvider | undefined,
-  routeOrModels?: string | Partial<Record<AgentProvider, readonly string[]>>,
-  modelsByAgent?: Partial<Record<AgentProvider, readonly string[]>>,
+  routeOrModels?: string | (Partial<Record<AgentProvider, readonly string[]>> & { opencodeGo?: readonly string[] }),
+  modelsByAgent?: Partial<Record<AgentProvider, readonly string[]>> & { opencodeGo?: readonly string[] },
 ): readonly string[] => {
   if (!agent) return [];
   const models = typeof routeOrModels === "object" ? routeOrModels : modelsByAgent;
   const route = typeof routeOrModels === "string" ? routeOrModels : undefined;
 
   if (agent === "dsh") {
+    if (route === "opencode-go" && models?.opencodeGo && models.opencodeGo.length > 0) {
+      return models.opencodeGo;
+    }
     if (route && dshCuratedModelsByRoute[route]) {
       return dshCuratedModelsByRoute[route];
     }
@@ -267,6 +539,37 @@ export const getCuratedModels = (
     return models[agent]!;
   }
   return curatedModelsByAgent[agent] ?? [];
+};
+
+export const MAX_VISIBLE_MODELS = 12;
+
+/**
+ * Models shown in the "model" view: the curated/discovered catalog narrowed by
+ * the typed search query (partial and misspelled input both match).
+ */
+export const getVisibleModels = (state: PickerState): readonly string[] => {
+  const curated = getCuratedModels(
+    state.selectedAgent,
+    state.selectedRoute,
+    state.modelsByAgent,
+  );
+  const query = state.modelFilter ?? "";
+  return query ? fuzzyFilter(curated, query) : curated;
+};
+
+/**
+ * Window of list indices to render so a long catalog stays inside the screen.
+ * The custom-model entry sits at index `total`, always rendered separately.
+ */
+export const modelViewport = (
+  total: number,
+  cursor: number,
+  size: number = MAX_VISIBLE_MODELS,
+): { start: number; end: number } => {
+  if (total <= size) return { start: 0, end: total };
+  const half = Math.floor(size / 2);
+  const start = Math.min(Math.max(cursor - half, 0), total - size);
+  return { start, end: start + size };
 };
 
 const allReasoningEfforts: readonly ReasoningEffort[] = [
@@ -286,6 +589,8 @@ export const getAvailableReasoning = (
 export type PickerView =
   | "main"
   | "agent"
+  | "preset"
+  | "manual_preset"
   | "route"
   | "manual_route"
   | "model"
@@ -306,11 +611,14 @@ export interface PickerState {
   language: Language;
   editingBinding?: BindingKey | undefined;
   selectedAgent?: AgentProvider | undefined;
+  selectedPreset?: string | undefined;
   selectedRoute?: string | undefined;
   selectedModel?: string | undefined;
   inputBuffer?: string | undefined;
   errorMessage?: string | undefined;
-  modelsByAgent?: Partial<Record<AgentProvider, readonly string[]>> | undefined;
+  modelsByAgent?: (Partial<Record<AgentProvider, readonly string[]>> & { opencodeGo?: readonly string[] }) | undefined;
+  modelFilter?: string | undefined;
+  catalogLoading?: boolean | undefined;
 }
 
 export type PickerKeyResult =
@@ -433,9 +741,9 @@ export const handlePickerKey = (
     }
 
     case "agent": {
-      const agentCount = AGENTS.length; // 4 agents
-      const maxIndex = agentCount; // 0: inherit, 1..4: agents
       const editingKey = state.editingBinding ?? "DEFAULT";
+      const hasInherit = editingKey !== "DEFAULT";
+      const maxIndex = hasInherit ? AGENTS.length : AGENTS.length - 1;
       if (key.name === "up") {
         return {
           type: "continue",
@@ -455,7 +763,7 @@ export const handlePickerKey = (
         };
       }
       if (key.name === "return" || key.name === "enter") {
-        if (state.cursor === 0) {
+        if (hasInherit && state.cursor === 0) {
           // Inherit -> clear binding
           const bindingIndex = BINDING_KEYS.indexOf(editingKey);
           return {
@@ -472,15 +780,18 @@ export const handlePickerKey = (
             },
           };
         }
-        const selectedAgent = AGENTS[state.cursor - 1];
+        const selectedAgent = hasInherit
+          ? AGENTS[state.cursor - 1]
+          : AGENTS[state.cursor];
         if (selectedAgent === "dsh") {
           return {
             type: "continue",
             state: {
               ...state,
-              view: "route",
+              view: "preset",
               cursor: 0,
               selectedAgent,
+              selectedPreset: undefined,
               selectedRoute: undefined,
             },
           };
@@ -511,6 +822,7 @@ export const handlePickerKey = (
           state: {
             ...state,
             view: "model",
+            modelFilter: undefined,
             cursor: 0,
             selectedAgent,
             selectedRoute: undefined,
@@ -528,7 +840,137 @@ export const handlePickerKey = (
             cursor: bindingIndex >= 0 ? bindingIndex : 0,
             editingBinding: undefined,
             selectedAgent: undefined,
+            selectedPreset: undefined,
             selectedRoute: undefined,
+          },
+        };
+      }
+      return { type: "continue", state };
+    }
+
+    case "preset": {
+      const editingKey = state.editingBinding ?? "DEFAULT";
+      const maxIndex = DSH_PRESETS.length; // 0..3: standard, minimal, code, cordis, 4: custom
+      if (key.name === "up") {
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            cursor: state.cursor > 0 ? state.cursor - 1 : maxIndex,
+          },
+        };
+      }
+      if (key.name === "down") {
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            cursor: state.cursor < maxIndex ? state.cursor + 1 : 0,
+          },
+        };
+      }
+      if (key.name === "return" || key.name === "enter") {
+        if (state.cursor === DSH_PRESETS.length) {
+          return {
+            type: "continue",
+            state: {
+              ...state,
+              view: "manual_preset",
+              cursor: 0,
+              inputBuffer: "",
+              errorMessage: undefined,
+            },
+          };
+        }
+        const selectedPreset = DSH_PRESETS[state.cursor];
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            view: "route",
+            cursor: 0,
+            selectedPreset,
+            selectedRoute: undefined,
+          },
+        };
+      }
+      if (key.name === "escape") {
+        const agentIndex = editingKey === "DEFAULT"
+          ? AGENTS.indexOf("dsh")
+          : AGENTS.indexOf("dsh") + 1;
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            view: "agent",
+            cursor: agentIndex >= 0 ? agentIndex : 0,
+            selectedAgent: undefined,
+            selectedPreset: undefined,
+            selectedRoute: undefined,
+          },
+        };
+      }
+      return { type: "continue", state };
+    }
+
+    case "manual_preset": {
+      if (key.name === "escape") {
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            view: "preset",
+            cursor: DSH_PRESETS.length,
+            inputBuffer: undefined,
+            errorMessage: undefined,
+          },
+        };
+      }
+      if (key.name === "backspace") {
+        const current = state.inputBuffer ?? "";
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            inputBuffer: current.slice(0, -1),
+            errorMessage: undefined,
+          },
+        };
+      }
+      if (key.name === "return" || key.name === "enter") {
+        const input = (state.inputBuffer ?? "").trim();
+        if (!input) {
+          return {
+            type: "continue",
+            state: {
+              ...state,
+              errorMessage: localize(
+                state.language,
+                "Preset name cannot be empty.",
+                "Имя пресета не может быть пустым.",
+              ),
+            },
+          };
+        }
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            view: "route",
+            cursor: 0,
+            selectedPreset: input,
+            inputBuffer: undefined,
+            errorMessage: undefined,
+          },
+        };
+      }
+      if (key.sequence && key.sequence.length === 1 && !key.ctrl) {
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            inputBuffer: (state.inputBuffer ?? "") + key.sequence,
+            errorMessage: undefined,
           },
         };
       }
@@ -576,21 +1018,22 @@ export const handlePickerKey = (
           state: {
             ...state,
             view: "model",
+            modelFilter: undefined,
             cursor: 0,
             selectedRoute,
           },
         };
       }
       if (key.name === "escape") {
-        const bindingIndex = BINDING_KEYS.indexOf(editingKey);
+        const presetIndex = state.selectedPreset
+          ? (DSH_PRESETS as readonly string[]).indexOf(state.selectedPreset)
+          : 0;
         return {
           type: "continue",
           state: {
             ...state,
-            view: "main",
-            cursor: bindingIndex >= 0 ? bindingIndex : 0,
-            editingBinding: undefined,
-            selectedAgent: undefined,
+            view: "preset",
+            cursor: presetIndex >= 0 ? presetIndex : DSH_PRESETS.length,
             selectedRoute: undefined,
           },
         };
@@ -601,16 +1044,12 @@ export const handlePickerKey = (
     case "manual_route": {
       const editingKey = state.editingBinding ?? "DEFAULT";
       if (key.name === "escape") {
-        const bindingIndex = BINDING_KEYS.indexOf(editingKey);
         return {
           type: "continue",
           state: {
             ...state,
-            view: "main",
-            cursor: bindingIndex >= 0 ? bindingIndex : 0,
-            editingBinding: undefined,
-            selectedAgent: undefined,
-            selectedRoute: undefined,
+            view: "route",
+            cursor: DSH_ROUTES.length,
             inputBuffer: undefined,
             errorMessage: undefined,
           },
@@ -647,6 +1086,7 @@ export const handlePickerKey = (
           state: {
             ...state,
             view: "model",
+            modelFilter: undefined,
             cursor: 0,
             selectedRoute: input,
             inputBuffer: undefined,
@@ -670,11 +1110,7 @@ export const handlePickerKey = (
     case "model": {
       const agent = state.selectedAgent ?? "codex";
       const editingKey = state.editingBinding ?? "DEFAULT";
-      const curated = getCuratedModels(
-        agent,
-        state.selectedRoute,
-        state.modelsByAgent,
-      );
+      const curated = getVisibleModels(state);
       const maxIndex = curated.length; // 0..curated.length - 1: curated, curated.length: custom
       if (key.name === "up") {
         return {
@@ -696,14 +1132,15 @@ export const handlePickerKey = (
       }
       if (key.name === "return" || key.name === "enter") {
         if (state.cursor === curated.length) {
-          // Custom model
+          // Custom model: carry the typed search over as a starting point.
           return {
             type: "continue",
             state: {
               ...state,
               view: "manual_model",
               cursor: 0,
-              inputBuffer: "",
+              inputBuffer: state.modelFilter ?? "",
+              modelFilter: undefined,
               errorMessage: undefined,
             },
           };
@@ -711,8 +1148,10 @@ export const handlePickerKey = (
         const modelName = curated[state.cursor] ?? "";
         const selectedModel =
           agent === "dsh" && state.selectedRoute
-            ? `${state.selectedRoute}/${modelName}`
-            : modelName;
+            ? `${state.selectedPreset ?? "standard"}/${state.selectedRoute}/${modelName}`
+            : agent === "dsh"
+              ? `${state.selectedPreset ?? "standard"}/${modelName}`
+              : modelName;
         return {
           type: "continue",
           state: {
@@ -724,16 +1163,62 @@ export const handlePickerKey = (
         };
       }
       if (key.name === "escape") {
-        const bindingIndex = BINDING_KEYS.indexOf(editingKey);
+        // First Esc clears an active search, a second one leaves the view.
+        if (state.modelFilter) {
+          return {
+            type: "continue",
+            state: { ...state, modelFilter: undefined, cursor: 0 },
+          };
+        }
+        if (agent === "dsh") {
+          const routeIndex = state.selectedRoute
+            ? (DSH_ROUTES as readonly string[]).indexOf(state.selectedRoute)
+            : 0;
+          return {
+            type: "continue",
+            state: {
+              ...state,
+              view: "route",
+              cursor: routeIndex >= 0 ? routeIndex : DSH_ROUTES.length,
+              selectedRoute: undefined,
+              modelFilter: undefined,
+            },
+          };
+        }
+        const agentIndex = editingKey === "DEFAULT"
+          ? AGENTS.indexOf(agent)
+          : AGENTS.indexOf(agent) + 1;
         return {
           type: "continue",
           state: {
             ...state,
-            view: "main",
-            cursor: bindingIndex >= 0 ? bindingIndex : 0,
-            editingBinding: undefined,
+            view: "agent",
+            cursor: agentIndex >= 0 ? agentIndex : 0,
             selectedAgent: undefined,
             selectedRoute: undefined,
+            modelFilter: undefined,
+          },
+        };
+      }
+      if (key.name === "backspace") {
+        const query = (state.modelFilter ?? "").slice(0, -1);
+        return {
+          type: "continue",
+          state: { ...state, modelFilter: query || undefined, cursor: 0 },
+        };
+      }
+      if (
+        key.sequence &&
+        key.sequence.length === 1 &&
+        !key.ctrl &&
+        key.sequence >= " "
+      ) {
+        return {
+          type: "continue",
+          state: {
+            ...state,
+            modelFilter: (state.modelFilter ?? "") + key.sequence,
+            cursor: 0,
           },
         };
       }
@@ -744,14 +1229,44 @@ export const handlePickerKey = (
       const agent = state.selectedAgent ?? "codex";
       const editingKey = state.editingBinding ?? "DEFAULT";
       if (key.name === "escape") {
-        const bindingIndex = BINDING_KEYS.indexOf(editingKey);
+        const curated = getCuratedModels(agent, state.selectedRoute, state.modelsByAgent);
+        if (curated.length > 0) {
+          return {
+            type: "continue",
+            state: {
+              ...state,
+              view: "model",
+              cursor: curated.length,
+              inputBuffer: undefined,
+              errorMessage: undefined,
+            },
+          };
+        }
+        if (agent === "dsh") {
+          const routeIndex = state.selectedRoute
+            ? (DSH_ROUTES as readonly string[]).indexOf(state.selectedRoute)
+            : 0;
+          return {
+            type: "continue",
+            state: {
+              ...state,
+              view: "route",
+              cursor: routeIndex >= 0 ? routeIndex : DSH_ROUTES.length,
+              selectedRoute: undefined,
+              inputBuffer: undefined,
+              errorMessage: undefined,
+            },
+          };
+        }
+        const agentIndex = editingKey === "DEFAULT"
+          ? AGENTS.indexOf(agent)
+          : AGENTS.indexOf(agent) + 1;
         return {
           type: "continue",
           state: {
             ...state,
-            view: "main",
-            cursor: bindingIndex >= 0 ? bindingIndex : 0,
-            editingBinding: undefined,
+            view: "agent",
+            cursor: agentIndex >= 0 ? agentIndex : 0,
             selectedAgent: undefined,
             selectedRoute: undefined,
             inputBuffer: undefined,
@@ -792,8 +1307,12 @@ export const handlePickerKey = (
               candidate = input;
             } else if (input.includes("/")) {
               candidate = `dsh:${input}`;
+            } else if (state.selectedPreset && state.selectedRoute) {
+              candidate = `dsh:${state.selectedPreset}/${state.selectedRoute}/${input}`;
+            } else if (state.selectedPreset) {
+              candidate = `dsh:${state.selectedPreset}/${input}`;
             } else if (state.selectedRoute) {
-              candidate = `dsh:${state.selectedRoute}/${input}`;
+              candidate = `dsh:standard/${state.selectedRoute}/${input}`;
             } else {
               candidate = `dsh:${input}`;
             }
@@ -925,16 +1444,37 @@ export const handlePickerKey = (
         };
       }
       if (key.name === "escape") {
-        const bindingIndex = BINDING_KEYS.indexOf(editingKey);
+        const curated = getCuratedModels(agent, state.selectedRoute, state.modelsByAgent);
+        if (curated.length === 0) {
+          return {
+            type: "continue",
+            state: {
+              ...state,
+              view: "manual_model",
+              cursor: 0,
+              inputBuffer: model,
+              selectedModel: undefined,
+            },
+          };
+        }
+        let modelName = model;
+        if (agent === "dsh") {
+          const prefix = state.selectedRoute
+            ? `${state.selectedPreset ?? "standard"}/${state.selectedRoute}/`
+            : `${state.selectedPreset ?? "standard"}/`;
+          if (model.startsWith(prefix)) {
+            modelName = model.slice(prefix.length);
+          } else if (state.selectedRoute && model.startsWith(`${state.selectedRoute}/`)) {
+            modelName = model.slice(state.selectedRoute.length + 1);
+          }
+        }
+        const modelIndex = curated.indexOf(modelName);
         return {
           type: "continue",
           state: {
             ...state,
-            view: "main",
-            cursor: bindingIndex >= 0 ? bindingIndex : 0,
-            editingBinding: undefined,
-            selectedAgent: undefined,
-            selectedRoute: undefined,
+            view: "model",
+            cursor: modelIndex >= 0 ? modelIndex : 0,
             selectedModel: undefined,
           },
         };
@@ -972,27 +1512,84 @@ export const renderPickerView = (state: PickerState): string => {
     }
 
     case "agent": {
+      const editingKey = state.editingBinding ?? "DEFAULT";
+      const hasInherit = editingKey !== "DEFAULT";
       lines.push(
         localize(
           lang,
-          `Select agent for ${state.editingBinding} (Enter to select, Esc to go back):`,
-          `Выберите агента для ${state.editingBinding} (Enter — выбрать, Esc — назад):`,
+          `Select agent for ${editingKey} (Enter to select, Esc to go back):`,
+          `Выберите агента для ${editingKey} (Enter — выбрать, Esc — назад):`,
         ),
       );
       lines.push("");
-      const inheritPrefix = state.cursor === 0 ? "> " : "  ";
-      lines.push(
-        `${inheritPrefix}${localize(lang, "— inherit —", "— наследовать —")}`,
-      );
+      if (hasInherit) {
+        const inheritPrefix = state.cursor === 0 ? "> " : "  ";
+        lines.push(
+          `${inheritPrefix}${getInheritOptionLabel(editingKey, state.bindings, lang)}`,
+        );
+      }
       AGENTS.forEach((agent, index) => {
-        const isSelected = state.cursor === index + 1;
+        const itemIndex = hasInherit ? index + 1 : index;
+        const isSelected = state.cursor === itemIndex;
         const prefix = isSelected ? "> " : "  ";
         const available = state.availability[agent] ?? false;
-        const status = available
-          ? localize(lang, "available", "доступен")
-          : localize(lang, "not found", "не найден");
+        const catalog =
+          agent === "pi"
+            ? state.modelsByAgent?.pi
+            : agent === "dsh"
+              ? state.modelsByAgent?.opencodeGo
+              : state.modelsByAgent?.[agent];
+        const status = !available
+          ? localize(lang, "not found", "не найден")
+          : state.catalogLoading && (agent === "pi" || agent === "dsh")
+            ? localize(lang, "loading catalog…", "загружаем каталог…")
+            : catalog && catalog.length > 0
+              ? localize(
+                  lang,
+                  `${catalog.length} models`,
+                  `моделей: ${catalog.length}`,
+                )
+              : localize(lang, "available", "доступен");
         lines.push(`${prefix}${agent} (${status})`);
       });
+      break;
+    }
+
+    case "preset": {
+      lines.push(
+        localize(
+          lang,
+          `Select dsh preset for ${state.editingBinding} (Enter to select, Esc to go back):`,
+          `Выберите пресет dsh для ${state.editingBinding} (Enter — выбрать, Esc — назад):`,
+        ),
+      );
+      lines.push("");
+      DSH_PRESETS.forEach((preset, index) => {
+        const isSelected = state.cursor === index;
+        const prefix = isSelected ? "> " : "  ";
+        const hint = formatDshPresetHint(preset, lang);
+        lines.push(`${prefix}${preset} (${hint})`);
+      });
+      const customPrefix = state.cursor === DSH_PRESETS.length ? "> " : "  ";
+      lines.push(
+        `${customPrefix}${localize(lang, "custom preset…", "свой пресет…")}`,
+      );
+      break;
+    }
+
+    case "manual_preset": {
+      lines.push(
+        localize(
+          lang,
+          `Enter preset name for dsh (${state.editingBinding}):`,
+          `Введите имя пресета для dsh (${state.editingBinding}):`,
+        ),
+      );
+      lines.push("");
+      lines.push(`> ${state.inputBuffer ?? ""}`);
+      if (state.errorMessage) {
+        lines.push(`  ${state.errorMessage}`);
+      }
       break;
     }
 
@@ -1038,21 +1635,37 @@ export const renderPickerView = (state: PickerState): string => {
       lines.push(
         localize(
           lang,
-          `Select ${agent} model for ${state.editingBinding} (Enter to select, Esc to go back):`,
-          `Выберите модель ${agent} для ${state.editingBinding} (Enter — выбрать, Esc — назад):`,
+          `Select ${agent} model for ${state.editingBinding} (type to search, Enter to select, Esc to go back):`,
+          `Выберите модель ${agent} для ${state.editingBinding} (набирайте для поиска, Enter — выбрать, Esc — назад):`,
         ),
       );
-      lines.push("");
-      const curated = getCuratedModels(
+      const total = getCuratedModels(
         agent,
         state.selectedRoute,
         state.modelsByAgent,
+      ).length;
+      const curated = getVisibleModels(state);
+      const query = state.modelFilter ?? "";
+      lines.push(
+        `${localize(lang, "Search", "Поиск")}: ${query}\u2588  (${curated.length}/${total})`,
       );
-      curated.forEach((model, index) => {
+      lines.push("");
+      if (curated.length === 0 && query) {
+        lines.push(
+          `  ${localize(lang, "no matches", "совпадений нет")}`,
+        );
+      }
+      const { start, end } = modelViewport(curated.length, state.cursor);
+      if (start > 0) lines.push(`  ${localize(lang, "…more above", "…выше ещё")}`);
+      curated.slice(start, end).forEach((model, offset) => {
+        const index = start + offset;
         const isSelected = state.cursor === index;
         const prefix = isSelected ? "> " : "  ";
         lines.push(`${prefix}${model}`);
       });
+      if (end < curated.length) {
+        lines.push(`  ${localize(lang, "…more below", "…ниже ещё")}`);
+      }
       const customPrefix = state.cursor === curated.length ? "> " : "  ";
       lines.push(
         `${customPrefix}${localize(lang, "custom model…", "своя модель…")}`,
@@ -1127,6 +1740,12 @@ export interface RunPickerOptions {
     ) => Promise<CommandResult>
   ) | undefined;
   piTimeoutMs?: number | undefined;
+  /**
+   * Catalogs fetched before the picker opened, so the model list is ready by
+   * the time the user reaches it. When omitted the picker starts its own fetch
+   * as soon as it opens.
+   */
+  preloadedModels?: Promise<AgentModelCatalog> | AgentModelCatalog | undefined;
   input?: NodeJS.ReadStream | undefined;
   output?: NodeJS.WriteStream | undefined;
 }
@@ -1143,6 +1762,18 @@ export const runModelBindingPicker = async (
     availability,
     options.language,
   );
+  // Start (or adopt) the catalog fetch immediately, so models are loading while
+  // the user is still on the bindings screen.
+  const catalogPromise = Promise.resolve(
+    options.preloadedModels ??
+      prefetchAgentModels({
+        availability,
+        runner: options.commandRunner,
+        timeoutMs: options.piTimeoutMs,
+        language: options.language,
+      }),
+  );
+  state = { ...state, catalogLoading: true };
 
   return new Promise<ModelBindings | null>((resolve) => {
     let previousLineCount = 0;
@@ -1157,11 +1788,27 @@ export const runModelBindingPicker = async (
       previousLineCount = lines.length;
     };
 
+    let finished = false;
+    const applyCatalog = (catalog: AgentModelCatalog) => {
+      state = {
+        ...state,
+        modelsByAgent: { ...catalog.models, ...state.modelsByAgent },
+        catalogLoading: false,
+        errorMessage: state.errorMessage ?? catalog.errors.pi ?? catalog.errors.opencodeGo,
+      };
+    };
+
     const cleanup = () => {
       if (input.isTTY && typeof input.setRawMode === "function") {
         input.setRawMode(false);
       }
       input.removeListener("keypress", onKeypress);
+      if (typeof input.pause === "function") {
+        input.pause();
+      }
+      if (typeof input.unref === "function") {
+        input.unref();
+      }
       output.write("\x1b[?25h"); // show cursor
       if (previousLineCount > 0) {
         output.write(`\x1b[${previousLineCount}A\x1b[0J`);
@@ -1171,34 +1818,19 @@ export const runModelBindingPicker = async (
     const onKeypress = async (_ch: string | undefined, key: readline.Key) => {
       if (
         state.view === "agent" &&
-        (key.name === "return" || key.name === "enter") &&
-        state.cursor > 0
+        (key.name === "return" || key.name === "enter")
       ) {
-        const agent = AGENTS[state.cursor - 1];
-        if (agent === "pi" && state.modelsByAgent?.pi === undefined) {
-          const fetchResult = await fetchPiModels({
-            runner: options.commandRunner,
-            timeoutMs: options.piTimeoutMs,
-            language: state.language,
-          });
-          if (fetchResult.ok) {
-            state = {
-              ...state,
-              modelsByAgent: {
-                ...state.modelsByAgent,
-                pi: fetchResult.models,
-              },
-              errorMessage: undefined,
-            };
-          } else {
-            state = {
-              ...state,
-              modelsByAgent: {
-                ...state.modelsByAgent,
-                pi: [],
-              },
-              errorMessage: fetchResult.error,
-            };
+        const editingKey = state.editingBinding ?? "DEFAULT";
+        const hasInherit = editingKey !== "DEFAULT";
+        const selectedIndex = hasInherit ? state.cursor - 1 : state.cursor;
+        if (selectedIndex >= 0) {
+          const agent = AGENTS[selectedIndex];
+          if (agent === "pi" && state.modelsByAgent?.pi === undefined) {
+            // Wait for the fetch already in flight rather than starting another.
+            await applyCatalog(await catalogPromise);
+          }
+          if (agent === "dsh" && state.modelsByAgent?.opencodeGo === undefined) {
+            await applyCatalog(await catalogPromise);
           }
         }
       }
@@ -1212,9 +1844,11 @@ export const runModelBindingPicker = async (
         state = result.state;
         render(state);
       } else if (result.type === "done") {
+        finished = true;
         cleanup();
         resolve(result.bindings);
       } else if (result.type === "cancel") {
+        finished = true;
         cleanup();
         resolve(null);
       }
@@ -1224,9 +1858,18 @@ export const runModelBindingPicker = async (
     if (input.isTTY && typeof input.setRawMode === "function") {
       input.setRawMode(true);
     }
+    if (typeof input.ref === "function") {
+      input.ref();
+    }
     input.resume();
     output.write("\x1b[?25l"); // hide cursor
     input.on("keypress", onKeypress);
     render(state);
+
+    void catalogPromise.then((catalog) => {
+      if (finished) return;
+      applyCatalog(catalog);
+      render(state);
+    });
   });
 };

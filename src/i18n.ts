@@ -1,7 +1,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { createInterface } from "node:readline/promises";
+
+import { runArrowMenu } from "./arrow-menu.js";
 
 export type Language = "en" | "ru";
 
@@ -48,18 +49,28 @@ export const resolveLanguage = async (
   const stored = await loadLanguage();
   if (stored && !askAgain) return stored;
   if (!interactive) return detectLanguage();
-  const input = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await input.question(
-    "Choose language / Выберите язык\n1. English\n2. Русский\n> ",
-  );
-  input.close();
-  const language: Language = answer.trim() === "1"
-    ? "en"
-    : answer.trim() === "2"
-      ? "ru"
-      : stored ?? detectLanguage();
+  const language = await chooseLanguage(stored ?? detectLanguage());
   await saveLanguage(language);
   return language;
+};
+
+/**
+ * Arrow-key language picker, mirroring the model picker's interaction.
+ * Returns `current` when the user cancels.
+ */
+export const chooseLanguage = async (
+  current: Language,
+): Promise<Language> => {
+  const options = [
+    { value: "en" as Language, label: "English" },
+    { value: "ru" as Language, label: "Русский" },
+  ];
+  const chosen = await runArrowMenu({
+    title: "Choose language / Выберите язык (Enter — select, Esc — keep current)",
+    options,
+    initialCursor: options.findIndex((option) => option.value === current),
+  });
+  return chosen ?? current;
 };
 
 const messages = {

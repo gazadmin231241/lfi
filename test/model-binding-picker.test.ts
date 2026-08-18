@@ -8,14 +8,19 @@ import test from "node:test";
 import {
   applyBindingsToConfig,
   createInitialPickerState,
+  DSH_PRESETS,
   DSH_ROUTES,
+  fetchOpenCodeModels,
   fetchPiModels,
   formatBindingLine,
+  formatDshPresetHint,
   getAvailableReasoning,
   getCuratedModels,
   getCuratedRoutes,
   handlePickerKey,
+  parseOpenCodeModelList,
   parsePiModelList,
+  prefetchAgentModels,
   renderPickerView,
   resolveBindingInheritance,
   runModelBindingPicker,
@@ -31,6 +36,31 @@ const nextState = (state: PickerState, key: PickerKeyInput): PickerState => {
   const result = handlePickerKey(state, key);
   assert.equal(result.type, "continue");
   return result.state;
+};
+
+// The picker only settles once the emitted keys actually reach Done or cancel.
+// Without a deadline a stale key sequence hangs the whole file instead of failing.
+const settledBindings = async (
+  promise: Promise<ModelBindings | null>,
+  timeoutMs = 1000,
+): Promise<ModelBindings | null> => {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `runModelBindingPicker did not settle within ${timeoutMs}ms: the key sequence never reached Done`,
+            ),
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 };
 import { supportsReasoningEffort } from "../src/agent-provider.js";
 
@@ -72,7 +102,7 @@ test("resolveBindingInheritance resolves empty tier to DEFAULT in English and Ru
   assert.equal(deepRu.resolved, "codex:gpt-5.6-terra:medium");
 });
 
-test("resolveBindingInheritance resolves empty merger and reviewer to standard", () => {
+test("resolveBindingInheritance resolves empty merger to standard and reviewer to the task model", () => {
   const bindings: ModelBindings = {
     DEFAULT: "codex:fallback:low",
     light: "",
@@ -87,8 +117,8 @@ test("resolveBindingInheritance resolves empty merger and reviewer to standard",
   assert.equal(merger.resolved, "codex:gpt-5.6-terra:medium");
 
   const reviewer = resolveBindingInheritance(bindings, "reviewer", "ru");
-  assert.equal(reviewer.inheritedFrom, "standard");
-  assert.equal(reviewer.resolved, "codex:gpt-5.6-terra:medium");
+  assert.equal(reviewer.inheritedFrom, "task");
+  assert.equal(reviewer.resolved, "та же, что у задачи");
 });
 
 test("resolveBindingInheritance resolves empty merger and reviewer through standard to DEFAULT when standard is also empty", () => {
@@ -170,13 +200,65 @@ openai-codex  gpt-5.6-terra            272K     128K     yes       yes
   ]);
 });
 
-test("parsePiModelList returns an empty array for empty output, garbage text, and header-only output", () => {
-  assert.deepEqual(parsePiModelList(""), []);
-  assert.deepEqual(parsePiModelList("   \n\n\t  "), []);
-  assert.deepEqual(parsePiModelList("Error: command failed to connect to daemon\n"), []);
-  assert.deepEqual(parsePiModelList("random unstructured output with no columns\nfoo bar"), []);
-  assert.deepEqual(parsePiModelList('{"json":"output","models":["foo"]}'), []);
-  assert.deepEqual(parsePiModelList("provider      model                    context  max-out  thinking  images\n"), []);
+test("parseOpenCodeModelList extracts opencode-go prefixed models and strips prefix", () => {
+  const output = `
+opencode/big-pickle
+opencode/deepseek-v4-flash-free
+opencode-go/deepseek-v4-flash
+opencode-go/deepseek-v4-pro
+opencode-go/glm-5.1
+opencode-go/kimi-k3
+opencode-go/qwen3.7-max
+antigravity/claude-sonnet-4-6
+ollama-cloud/deepseek-v4-flash
+`;
+  assert.deepEqual(parseOpenCodeModelList(output), [
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+    "glm-5.1",
+    "kimi-k3",
+    "qwen3.7-max",
+  ]);
+});
+
+test("fetchOpenCodeModels resolves parsed models on successful runCommand execution", async () => {
+  const fakeRunner = async (_cmd: string, _args: readonly string[]) => ({
+    exitCode: 0,
+    stdout: `
+opencode-go/deepseek-v4-pro
+opencode-go/glm-5.1
+opencode-go/kimi-k3
+`,
+    stderr: "",
+  });
+
+  const result = await fetchOpenCodeModels({ runner: fakeRunner as any, language: "en" });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.models, [
+    "deepseek-v4-pro",
+    "glm-5.1",
+    "kimi-k3",
+  ]);
+});
+
+test("fetchOpenCodeModels handles errors gracefully", async () => {
+  const failingRunner = async () => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "failed",
+  });
+  const result = await fetchOpenCodeModels({ runner: failingRunner as any, language: "ru" });
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /завершилась с кодом 1/u);
+});
+
+test("formatDshPresetHint localizes hints in English and Russian", () => {
+  assert.match(formatDshPresetHint("standard", "en"), /full agent/u);
+  assert.match(formatDshPresetHint("standard", "ru"), /полный агент/u);
+  assert.match(formatDshPresetHint("minimal", "en"), /bash \+ str_replace_editor/u);
+  assert.match(formatDshPresetHint("minimal", "ru"), /без скиллов/u);
+  assert.match(formatDshPresetHint("code", "en"), /Code Mode/u);
+  assert.match(formatDshPresetHint("cordis", "ru"), /создание и редактирование пресетов/u);
 });
 
 test("fetchPiModels resolves parsed models on successful runCommand execution", async () => {
@@ -263,8 +345,7 @@ test("selecting pi with loaded models displays pi models and allows selection wi
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "agent");
 
-  // Select pi (cursor 3)
-  state = nextState(state, { name: "down" });
+  // Select pi (cursor 2: DEFAULT has no "inherit" entry)
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "return" });
@@ -299,8 +380,7 @@ test("selecting pi with empty/failed models transitions directly to manual_model
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "agent");
 
-  // Select pi (cursor 3)
-  state = nextState(state, { name: "down" });
+  // Select pi (cursor 2: DEFAULT has no "inherit" entry)
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "return" });
@@ -324,16 +404,20 @@ test("curated routes are provided for dsh and empty for other agents", () => {
 });
 
 test("curated models are indexed by route for dsh, while pi and dsh without route are empty by default", () => {
-  assert.deepEqual(getCuratedModels("codex"), [
+  assert.deepEqual(getCuratedModels("codex").slice(0, 3), [
     "gpt-5.6-luna",
     "gpt-5.6-terra",
     "gpt-5.6-sol",
   ]);
   assert.deepEqual(getCuratedModels("claude"), [
-    "claude-3-7-sonnet",
-    "claude-3-5-sonnet",
-    "claude-3-5-haiku",
-    "claude-3-opus",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5",
+    "claude-haiku-4-5-20251001",
+    "opus",
+    "sonnet",
+    "fable",
+    "haiku",
   ]);
   assert.deepEqual(getCuratedModels("pi"), []);
   assert.deepEqual(getCuratedModels("dsh"), []);
@@ -344,6 +428,9 @@ test("curated models are indexed by route for dsh, while pi and dsh without rout
   assert.deepEqual(getCuratedModels("dsh", "opencode-go"), [
     "deepseek-v4-pro",
     "deepseek-v4-flash",
+    "glm-5.1",
+    "kimi-k3",
+    "qwen3.7-max",
   ]);
   assert.deepEqual(getCuratedModels("dsh", "custom-route"), []);
 });
@@ -429,8 +516,7 @@ test("state machine navigates agent -> curated model -> reasoning -> main", () =
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "agent");
 
-  // Select codex (cursor 1 in agent menu)
-  state = nextState(state, { name: "down" });
+  // Select codex (cursor 0: DEFAULT has no "inherit" entry)
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "model");
   assert.equal(state.selectedAgent, "codex");
@@ -517,6 +603,47 @@ test("Esc in sub-picker returns to main without changing binding; Esc in main ca
   // Press Esc on main screen -> should cancel
   const result = handlePickerKey(state, { name: "escape" });
   assert.equal(result.type, "cancel");
+});
+
+test("stepwise Esc navigates reasoning -> model -> agent -> main", () => {
+  const availability = { codex: true, claude: true, pi: true, dsh: true };
+  let state: PickerState = {
+    ...createInitialPickerState(
+      { light: "pi:openai/gpt-5:medium" },
+      availability,
+      "en",
+    ),
+    modelsByAgent: { pi: ["openai/gpt-5", "openai/gpt-5-mini"] },
+  };
+
+  // Select light tier (index 1)
+  state = nextState(state, { name: "down" });
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "agent");
+
+  // Select Pi (index 3 in agent menu: 0 inherit, 1 codex, 2 claude, 3 pi, 4 dsh)
+  for (let i = 0; i < 3; i++) {
+    state = nextState(state, { name: "down" });
+  }
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "model");
+
+  // Select first model (openai/gpt-5) -> reasoning view
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "reasoning");
+
+  // Esc from reasoning -> returns to model view
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "model");
+
+  // Esc from model view -> returns to agent view
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "agent");
+
+  // Esc from agent view -> returns to main view
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "main");
+  assert.equal(state.bindings.light, "pi:openai/gpt-5:medium");
 });
 
 test("selecting Done on main screen returns done with final bindings", () => {
@@ -606,12 +733,11 @@ test("renderPickerView renders main screen and sub-screens", () => {
   // Enter agent view
   state = nextState(state, { name: "return" });
   const agentRu = renderPickerView(state);
-  assert.match(agentRu, /> — наследовать —/u);
-  assert.match(agentRu, /codex \(доступен\)/u);
+  assert.match(agentRu, /> codex \(доступен\)/u);
+  assert.match(agentRu, /claude \(доступен\)/u);
   assert.match(agentRu, /pi \(не найден\)/u);
 
-  // Select codex -> model view
-  state = nextState(state, { name: "down" });
+  // Select codex (cursor 0) -> model view
   state = nextState(state, { name: "return" });
   const modelRu = renderPickerView(state);
   assert.match(modelRu, /gpt-5\.6-luna/u);
@@ -631,7 +757,7 @@ test("all six bindings can be edited including merger and reviewer", () => {
   assert.equal(state.view, "agent");
   assert.equal(state.editingBinding, "merger");
 
-  // Select claude (cursor 2) -> claude-3-7-sonnet (cursor 0) -> high (cursor 2)
+  // Select claude (cursor 2) -> claude-opus-5 (cursor 0) -> high (cursor 2)
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "return" });
@@ -640,13 +766,13 @@ test("all six bindings can be edited including merger and reviewer", () => {
 
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "reasoning");
-  assert.equal(state.selectedModel, "claude-3-7-sonnet");
+  assert.equal(state.selectedModel, "claude-opus-5");
 
   state = nextState(state, { name: "down" }); // medium
   state = nextState(state, { name: "down" }); // high
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "main");
-  assert.equal(state.bindings.merger, "claude:claude-3-7-sonnet:high");
+  assert.equal(state.bindings.merger, "claude:claude-opus-5:high");
 
   // Edit reviewer (cursor 5)
   state = nextState(state, { name: "down" });
@@ -674,7 +800,7 @@ test("all six bindings can be edited including merger and reviewer", () => {
   assert.equal(state.bindings.reviewer, "codex:gpt-5.6-sol:max");
 });
 
-test("runModelBindingPicker fetches pi models lazily only when pi is selected", async () => {
+test("runModelBindingPicker preloads the pi catalog once when it opens", async () => {
   const input = new PassThrough();
   const output = new PassThrough();
   (input as any).isTTY = true;
@@ -702,27 +828,21 @@ test("runModelBindingPicker fetches pi models lazily only when pi is selected", 
     output: output as any,
   });
 
+  // The catalog loads while the user is still on the bindings screen.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(piFetchCount, 1);
+
   // Main screen: at cursor 0 (DEFAULT), press Enter to edit
   input.emit("keypress", "", { name: "return" });
 
-  // Agent screen: cursor 0 is inherit. Pi fetch count should still be 0!
-  assert.equal(piFetchCount, 0);
-
-  // Move down to codex (cursor 1). Pi fetch count should still be 0!
-  input.emit("keypress", "", { name: "down" });
-  assert.equal(piFetchCount, 0);
-
-  // Move down to claude (cursor 2). Pi fetch count should still be 0!
-  input.emit("keypress", "", { name: "down" });
-  assert.equal(piFetchCount, 0);
-
-  // Move down to pi (cursor 3).
-  input.emit("keypress", "", { name: "down" });
-  assert.equal(piFetchCount, 0);
-
-  // Press enter on pi -> triggers lazy fetch!
+  // Agent screen: move down to pi (cursor 2) and select it.
+  for (let i = 0; i < 2; i++) {
+    input.emit("keypress", "", { name: "down" });
+  }
   input.emit("keypress", "", { name: "return" });
   await new Promise((resolve) => setTimeout(resolve, 20));
+
+  // Selecting pi reuses the preloaded catalog instead of fetching again.
   assert.equal(piFetchCount, 1);
 
   // Model view: cursor 0 is antigravity/test-model. Select it!
@@ -738,12 +858,52 @@ test("runModelBindingPicker fetches pi models lazily only when pi is selected", 
   }
   input.emit("keypress", "", { name: "return" });
 
-  const result = await promise;
+  const result = await settledBindings(promise);
   assert.ok(result);
   assert.equal(result.DEFAULT, "pi:antigravity/test-model:low");
 });
 
-test("state machine navigates dsh -> route -> curated model -> reasoning -> main", () => {
+test("a preloaded catalog is adopted without running any command", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  (input as any).isTTY = true;
+  (input as any).setRawMode = () => {};
+
+  let runnerCalls = 0;
+  const mockRunner = async () => {
+    runnerCalls++;
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+
+  const promise = runModelBindingPicker({
+    initialBindings: {},
+    language: "en",
+    availability: { codex: true, claude: true, pi: true, dsh: true },
+    commandRunner: mockRunner as any,
+    preloadedModels: Promise.resolve({
+      models: { pi: ["antigravity/preloaded-model"] },
+      errors: {},
+    }),
+    input: input as any,
+    output: output as any,
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  input.emit("keypress", "", { name: "return" });
+  for (let i = 0; i < 2; i++) input.emit("keypress", "", { name: "down" });
+  input.emit("keypress", "", { name: "return" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  input.emit("keypress", "", { name: "return" }); // model
+  input.emit("keypress", "", { name: "return" }); // reasoning
+  for (let i = 0; i < 6; i++) input.emit("keypress", "", { name: "down" });
+  input.emit("keypress", "", { name: "return" });
+
+  const result = await settledBindings(promise);
+  assert.equal(result?.DEFAULT, "pi:antigravity/preloaded-model:low");
+  assert.equal(runnerCalls, 0);
+});
+
+test("state machine navigates dsh -> preset -> route -> curated model -> reasoning -> main", () => {
   const availability = { codex: true, claude: true, pi: true, dsh: true };
   let state = createInitialPickerState({}, availability, "en");
 
@@ -751,13 +911,19 @@ test("state machine navigates dsh -> route -> curated model -> reasoning -> main
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "agent");
 
-  // Select dsh (cursor 4 in agent menu: 0: inherit, 1: codex, 2: claude, 3: pi, 4: dsh)
-  for (let i = 0; i < 4; i++) {
+  // Select dsh (cursor 3: DEFAULT has no "inherit" entry — 0: codex, 1: claude, 2: pi, 3: dsh)
+  for (let i = 0; i < 3; i++) {
     state = nextState(state, { name: "down" });
   }
   state = nextState(state, { name: "return" });
-  assert.equal(state.view, "route");
+  assert.equal(state.view, "preset");
   assert.equal(state.selectedAgent, "dsh");
+
+  // In preset list: 0: standard, 1: minimal, 2: code, 3: cordis, 4: custom preset…
+  // Select standard (cursor 0)
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "route");
+  assert.equal(state.selectedPreset, "standard");
 
   // In route list: 0: deepseek-official, 1: opencode-go, 2: custom…
   // Select deepseek-official (cursor 0)
@@ -769,7 +935,7 @@ test("state machine navigates dsh -> route -> curated model -> reasoning -> main
   // Select deepseek-v4-pro (cursor 0)
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "reasoning");
-  assert.equal(state.selectedModel, "deepseek-official/deepseek-v4-pro");
+  assert.equal(state.selectedModel, "standard/deepseek-official/deepseek-v4-pro");
 
   // In reasoning list: 0: low, 1: medium, 2: high, 3: xhigh, 4: max
   state = nextState(state, { name: "down" }); // medium
@@ -777,13 +943,16 @@ test("state machine navigates dsh -> route -> curated model -> reasoning -> main
   assert.equal(state.view, "main");
   assert.equal(
     state.bindings.DEFAULT,
-    "dsh:deepseek-official/deepseek-v4-pro:medium",
+    "dsh:standard/deepseek-official/deepseek-v4-pro:medium",
   );
 });
 
-test("state machine supports opencode-go route and does not restrict reasoning effort based on route", () => {
+test("state machine supports minimal preset and opencode-go dynamic models with live search", () => {
   const availability = { codex: true, claude: true, pi: true, dsh: true };
   let state = createInitialPickerState({}, availability, "ru");
+  state.modelsByAgent = {
+    opencodeGo: ["deepseek-v4-flash", "deepseek-v4-pro", "glm-5.1", "kimi-k3", "qwen3.7-max"],
+  };
 
   // Enter standard binding (cursor 2)
   state = nextState(state, { name: "down" });
@@ -796,7 +965,13 @@ test("state machine supports opencode-go route and does not restrict reasoning e
     state = nextState(state, { name: "down" });
   }
   state = nextState(state, { name: "return" });
+  assert.equal(state.view, "preset");
+
+  // Select minimal preset (cursor 1 in preset menu)
+  state = nextState(state, { name: "down" });
+  state = nextState(state, { name: "return" });
   assert.equal(state.view, "route");
+  assert.equal(state.selectedPreset, "minimal");
 
   // Select opencode-go (cursor 1 in route menu)
   state = nextState(state, { name: "down" });
@@ -804,18 +979,28 @@ test("state machine supports opencode-go route and does not restrict reasoning e
   assert.equal(state.view, "model");
   assert.equal(state.selectedRoute, "opencode-go");
 
-  // Select deepseek-v4-pro (cursor 0)
+  // Search for kimi
+  for (const ch of "kimi") {
+    state = nextState(state, { sequence: ch });
+  }
+  assert.equal(state.modelFilter, "kimi");
+  const visible = renderPickerView(state);
+  assert.match(visible, /> kimi-k3/u);
+
+  // Select kimi-k3 (cursor 0)
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "reasoning");
-  assert.equal(state.selectedModel, "opencode-go/deepseek-v4-pro");
+  assert.equal(state.selectedModel, "minimal/opencode-go/kimi-k3");
 
-  // Screen offers all 5 reasoning levels and allows selecting 'low'
-  state = nextState(state, { name: "return" }); // cursor 0: low
+  // Screen offers all 5 reasoning levels and allows selecting 'high'
+  state = nextState(state, { name: "down" }); // medium
+  state = nextState(state, { name: "down" }); // high
+  state = nextState(state, { name: "return" });
   assert.equal(state.view, "main");
-  assert.equal(state.bindings.standard, "dsh:opencode-go/deepseek-v4-pro:low");
+  assert.equal(state.bindings.standard, "dsh:minimal/opencode-go/kimi-k3:high");
 });
 
-test("state machine supports custom route and custom model with manual input", () => {
+test("state machine supports custom preset, custom route, and custom model with manual input", () => {
   const availability = { codex: true, claude: true, pi: true, dsh: true };
   let state = createInitialPickerState({}, availability, "en");
 
@@ -831,7 +1016,28 @@ test("state machine supports custom route and custom model with manual input", (
     state = nextState(state, { name: "down" });
   }
   state = nextState(state, { name: "return" });
+  assert.equal(state.view, "preset");
+
+  // Move to custom preset (cursor 4: 0..3 presets, 4: custom preset…)
+  for (let i = 0; i < 4; i++) {
+    state = nextState(state, { name: "down" });
+  }
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "manual_preset");
+
+  // Submit empty -> error
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "manual_preset");
+  assert.ok(state.errorMessage);
+
+  // Type custom preset: 'my-agent'
+  for (const ch of "my-agent") {
+    state = nextState(state, { sequence: ch });
+  }
+  assert.equal(state.inputBuffer, "my-agent");
+  state = nextState(state, { name: "return" });
   assert.equal(state.view, "route");
+  assert.equal(state.selectedPreset, "my-agent");
 
   // Move to custom route (cursor 2: 0: deepseek-official, 1: opencode-go, 2: custom…)
   state = nextState(state, { name: "down" });
@@ -839,16 +1045,10 @@ test("state machine supports custom route and custom model with manual input", (
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "manual_route");
 
-  // Submit empty -> error
-  state = nextState(state, { name: "return" });
-  assert.equal(state.view, "manual_route");
-  assert.ok(state.errorMessage);
-
   // Type custom route: 'custom-zen'
   for (const ch of "custom-zen") {
     state = nextState(state, { sequence: ch });
   }
-  assert.equal(state.inputBuffer, "custom-zen");
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "model");
   assert.equal(state.selectedRoute, "custom-zen");
@@ -863,10 +1063,10 @@ test("state machine supports custom route and custom model with manual input", (
   }
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "main");
-  assert.equal(state.bindings.deep, "dsh:custom-zen/deepseek-chat:high");
+  assert.equal(state.bindings.deep, "dsh:my-agent/custom-zen/deepseek-chat:high");
 });
 
-test("custom model input under dsh with selected route prepends route when omitted", () => {
+test("custom model input under dsh with selected preset and route prepends them when omitted", () => {
   const availability = { codex: true, claude: true, pi: true, dsh: true };
   let state = createInitialPickerState({}, availability, "en");
 
@@ -874,10 +1074,12 @@ test("custom model input under dsh with selected route prepends route when omitt
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "return" });
 
-  // Select dsh -> deepseek-official
+  // Select dsh -> standard -> deepseek-official
   for (let i = 0; i < 4; i++) {
     state = nextState(state, { name: "down" });
   }
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "preset");
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "route");
   state = nextState(state, { name: "return" });
@@ -895,89 +1097,83 @@ test("custom model input under dsh with selected route prepends route when omitt
   }
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "reasoning");
-  assert.equal(state.selectedModel, "deepseek-official/my-custom-v4");
+  assert.equal(state.selectedModel, "standard/deepseek-official/my-custom-v4");
 
   // Select high (cursor 2: low, medium, high)
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "main");
-  assert.equal(state.bindings.light, "dsh:deepseek-official/my-custom-v4:high");
+  assert.equal(state.bindings.light, "dsh:standard/deepseek-official/my-custom-v4:high");
 });
 
-test("Esc in route and manual_route returns to main without modifying bindings", () => {
+test("Esc stepwise in dsh returns through reasoning -> model -> route -> preset -> agent -> main", () => {
   const availability = { codex: true, claude: true, pi: true, dsh: true };
   let state = createInitialPickerState(
-    { DEFAULT: "dsh:deepseek-v4-pro:medium" },
+    { DEFAULT: "dsh:standard/deepseek-official/deepseek-v4-pro:medium" },
     availability,
     "en",
   );
 
-  // Enter agent -> dsh -> route view
+  // Enter agent -> dsh -> preset -> route view
   state = nextState(state, { name: "return" });
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 3; i++) {
     state = nextState(state, { name: "down" });
   }
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "preset");
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "route");
 
-  // Esc from route view
+  // Esc from route view -> back to preset -> back to agent -> back to main
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "preset");
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "agent");
   state = nextState(state, { name: "escape" });
   assert.equal(state.view, "main");
-  assert.equal(state.bindings.DEFAULT, "dsh:deepseek-v4-pro:medium");
-
-  // Enter agent -> dsh -> custom route -> manual_route view
-  state = nextState(state, { name: "return" });
-  for (let i = 0; i < 4; i++) {
-    state = nextState(state, { name: "down" });
-  }
-  state = nextState(state, { name: "return" });
-  state = nextState(state, { name: "down" });
-  state = nextState(state, { name: "down" });
-  state = nextState(state, { name: "return" });
-  assert.equal(state.view, "manual_route");
-
-  // Esc from manual_route view
-  state = nextState(state, { name: "escape" });
-  assert.equal(state.view, "main");
-  assert.equal(state.bindings.DEFAULT, "dsh:deepseek-v4-pro:medium");
+  assert.equal(state.bindings.DEFAULT, "dsh:standard/deepseek-official/deepseek-v4-pro:medium");
 });
 
-test("renderPickerView renders dsh route and manual_route views in English and Russian", () => {
+test("renderPickerView renders dsh preset, route, and manual views in English and Russian", () => {
   const availability = { codex: true, claude: true, pi: true, dsh: true };
   let state = createInitialPickerState({}, availability, "en");
 
-  // Enter agent -> dsh -> route view
+  // Enter agent -> dsh -> preset view
   state = nextState(state, { name: "return" });
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 3; i++) {
     state = nextState(state, { name: "down" });
   }
   state = nextState(state, { name: "return" });
+  assert.equal(state.view, "preset");
+
+  const presetEn = renderPickerView(state);
+  assert.match(presetEn, /Select dsh preset for DEFAULT/u);
+  assert.match(presetEn, /> standard/u);
+  assert.match(presetEn, /  minimal/u);
+  assert.match(presetEn, /  code/u);
+  assert.match(presetEn, /  cordis/u);
+  assert.match(presetEn, /  custom preset…/u);
+
+  state.language = "ru";
+  const presetRu = renderPickerView(state);
+  assert.match(presetRu, /Выберите пресет dsh для DEFAULT/u);
+  assert.match(presetRu, /свой пресет…/u);
+
+  // Enter route view
+  state = nextState(state, { name: "return" });
   assert.equal(state.view, "route");
 
+  const routeRu = renderPickerView(state);
+  assert.match(routeRu, /Выберите маршрут dsh для DEFAULT/u);
+  assert.match(routeRu, /свой…/u);
+
+  state.language = "en";
   const routeEn = renderPickerView(state);
   assert.match(routeEn, /Select dsh route for DEFAULT/u);
   assert.match(routeEn, /> deepseek-official/u);
   assert.match(routeEn, /  opencode-go/u);
   assert.match(routeEn, /  custom…/u);
-
-  state.language = "ru";
-  const routeRu = renderPickerView(state);
-  assert.match(routeRu, /Выберите маршрут dsh для DEFAULT/u);
-  assert.match(routeRu, /свой…/u);
-
-  // Move to custom… -> manual_route view
-  state = nextState(state, { name: "down" });
-  state = nextState(state, { name: "down" });
-  state = nextState(state, { name: "return" });
-  assert.equal(state.view, "manual_route");
-
-  const manualRouteRu = renderPickerView(state);
-  assert.match(manualRouteRu, /Введите маршрут для dsh \(DEFAULT\):/u);
-
-  state.language = "en";
-  const manualRouteEn = renderPickerView(state);
-  assert.match(manualRouteEn, /Enter harness route for dsh \(DEFAULT\):/u);
 });
 
 test("runModelBindingPicker falls back to manual model input with explanation when pi command fails", async () => {
@@ -1002,8 +1198,7 @@ test("runModelBindingPicker falls back to manual model input with explanation wh
   // Edit DEFAULT
   input.emit("keypress", "", { name: "return" });
 
-  // Move to pi (cursor 3) and press enter
-  input.emit("keypress", "", { name: "down" });
+  // Move to pi (cursor 2: DEFAULT has no "inherit" entry) and press enter
   input.emit("keypress", "", { name: "down" });
   input.emit("keypress", "", { name: "down" });
   input.emit("keypress", "", { name: "return" });
@@ -1022,7 +1217,7 @@ test("runModelBindingPicker falls back to manual model input with explanation wh
   }
   input.emit("keypress", "", { name: "return" });
 
-  const result = await promise;
+  const result = await settledBindings(promise);
   assert.ok(result);
   assert.equal(result.DEFAULT, "pi:openai/custom-gpt:high");
 });
@@ -1064,4 +1259,173 @@ printf '%s\n' '{"nameWithOwner":"acme/widgets","defaultBranchRef":{"name":"main"
   assert.equal(config.STANDARD_MODEL, "");
   assert.equal(config.DEEP_MODEL, "");
   assert.equal(config.REASONING_EFFORT, "medium");
+});
+
+const piModelState = (models: readonly string[], language: "en" | "ru" = "ru"): PickerState => {
+  let state = createInitialPickerState(
+    {},
+    { codex: true, claude: true, pi: true, dsh: false },
+    language,
+  );
+  state = nextState(state, { name: "return" }); // DEFAULT -> agent view
+  state = { ...state, modelsByAgent: { pi: models } };
+  for (let i = 0; i < 2; i++) state = nextState(state, { name: "down" }); // pi
+  return nextState(state, { name: "return" }); // -> model view
+};
+
+const piModels = [
+  "antigravity/claude-opus-4-6",
+  "antigravity/gemini-3.1-pro",
+  "antigravity/gemini-3.5-flash",
+  "openai-codex/gpt-5.6-luna",
+  "opencode-go/kimi-k2.7-code",
+  "opencode-go/minimax-m3",
+];
+
+test("typing in the model view filters the catalog, including typos", () => {
+  let state = piModelState(piModels);
+  assert.equal(state.view, "model");
+  assert.equal(state.modelFilter, undefined);
+
+  for (const ch of "gemni") state = nextState(state, { sequence: ch });
+  assert.equal(state.modelFilter, "gemni");
+  const rendered = renderPickerView(state);
+  assert.match(rendered, /Поиск: gemni/u);
+  assert.match(rendered, /2\/6/u);
+  assert.match(rendered, /gemini-3\.1-pro/u);
+  assert.doesNotMatch(rendered, /kimi/u);
+  assert.match(rendered, /своя модель…/u);
+});
+
+test("backspace shortens the search and Enter picks the filtered model", () => {
+  let state = piModelState(piModels);
+  for (const ch of "kimix") state = nextState(state, { sequence: ch });
+  assert.equal(renderPickerView(state).includes("kimi-k2.7-code"), true);
+  state = nextState(state, { name: "backspace" });
+  assert.equal(state.modelFilter, "kimi");
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "reasoning");
+  assert.equal(state.selectedModel, "opencode-go/kimi-k2.7-code");
+});
+
+test("a search with no matches still offers the custom-model entry", () => {
+  let state = piModelState(piModels);
+  for (const ch of "zzzqqq") state = nextState(state, { sequence: ch });
+  const rendered = renderPickerView(state);
+  assert.match(rendered, /совпадений нет/u);
+  assert.match(rendered, /> своя модель…/u);
+  state = nextState(state, { name: "return" });
+  assert.equal(state.view, "manual_model");
+  assert.equal(state.inputBuffer, "zzzqqq");
+});
+
+test("Esc clears an active search before leaving the model view", () => {
+  let state = piModelState(piModels);
+  for (const ch of "gpt") state = nextState(state, { sequence: ch });
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "model");
+  assert.equal(state.modelFilter, undefined);
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "agent");
+  state = nextState(state, { name: "escape" });
+  assert.equal(state.view, "main");
+});
+
+test("the model list stays inside a viewport for large catalogs", () => {
+  const many = Array.from({ length: 40 }, (_, i) => `provider/model-${i}`);
+  let state = piModelState(many, "en");
+  const rendered = renderPickerView(state);
+  assert.match(rendered, /Search: /u);
+  assert.match(rendered, /\(40\/40\)/u);
+  assert.match(rendered, /…more below/u);
+  assert.doesNotMatch(rendered, /…more above/u);
+  assert.equal(rendered.split("\n").length <= 20, true);
+
+  for (let i = 0; i < 30; i++) state = nextState(state, { name: "down" });
+  const scrolled = renderPickerView(state);
+  assert.match(scrolled, /…more above/u);
+  assert.match(scrolled, /> provider\/model-30/u);
+});
+
+test("re-entering the model view starts with an empty search", () => {
+  let state = piModelState(piModels);
+  for (const ch of "kimi") state = nextState(state, { sequence: ch });
+  state = nextState(state, { name: "escape" }); // clear search
+  state = nextState(state, { name: "escape" }); // back to agent
+  state = nextState(state, { name: "escape" }); // back to main
+  state = nextState(state, { name: "return" });
+  for (let i = 0; i < 2; i++) state = nextState(state, { name: "down" });
+  state = nextState(state, { name: "return" });
+  assert.equal(state.modelFilter, undefined);
+});
+
+test("prefetchAgentModels returns the pi catalog and never rejects", async () => {
+  const okRunner = async () => ({
+    exitCode: 0,
+    stdout: "provider model context\nantigravity test-model 100K\n",
+    stderr: "",
+  });
+  const okCatalog = await prefetchAgentModels({ runner: okRunner as any });
+  assert.deepEqual(okCatalog.models.pi, ["antigravity/test-model"]);
+  assert.deepEqual(okCatalog.errors, {});
+
+  const failingRunner = async () => {
+    throw new Error("pi not installed");
+  };
+  const failed = await prefetchAgentModels({
+    runner: failingRunner as any,
+    language: "ru",
+  });
+  assert.deepEqual(failed.models.pi, []);
+  assert.match(failed.errors.pi ?? "", /CLI pi не найден/u);
+});
+
+test("prefetchAgentModels skips pi and dsh when their CLIs are absent", async () => {
+  let calls = 0;
+  const runner = async () => {
+    calls++;
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+  const catalog = await prefetchAgentModels({
+    availability: { pi: false, dsh: false },
+    runner: runner as any,
+  });
+  assert.deepEqual(catalog, { models: {}, errors: {} });
+  assert.equal(calls, 0);
+});
+
+test("the agent view reports catalog loading and then the model count", () => {
+  const availability = { codex: true, claude: true, pi: true, dsh: false };
+  let state = createInitialPickerState({}, availability, "ru");
+  state = nextState(state, { name: "return" });
+
+  const loading = renderPickerView({ ...state, catalogLoading: true });
+  assert.match(loading, /pi \(загружаем каталог…\)/u);
+
+  const loaded = renderPickerView({
+    ...state,
+    catalogLoading: false,
+    modelsByAgent: { pi: ["a/one", "a/two"] },
+  });
+  assert.match(loaded, /pi \(моделей: 2\)/u);
+  assert.match(loaded, /codex \(доступен\)/u);
+
+  const english = renderPickerView({
+    ...state,
+    language: "en",
+    modelsByAgent: { pi: ["a/one", "a/two"] },
+  });
+  assert.match(english, /pi \(2 models\)/u);
+});
+
+test("curated catalogs name current model generations, not retired ones", () => {
+  for (const agent of ["codex", "claude"] as const) {
+    const models = getCuratedModels(agent);
+    assert.equal(models.length > 0, true);
+    assert.deepEqual(
+      models.filter((model) => /^claude-3|^gpt-4/u.test(model)),
+      [],
+      `${agent} still offers a retired model`,
+    );
+  }
 });

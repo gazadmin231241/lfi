@@ -128,10 +128,11 @@ The screen displays the resolved model string for every binding so inherited
 values are always visible. Selecting a binding walks through:
 1. **Agent:** `codex`, `pi`, `claude`, or `dsh`. The first option is
    `— inherit —`, which clears the binding back to its inherited fallback.
-2. **Route** (only for `dsh`): `deepseek-official`, `opencode-go`, or `custom…`.
-3. **Model:** live catalog from `pi --list-models` when `pi` is selected;
-   curated models for other agents; or `custom model…` for freeform text input.
-4. **Reasoning effort:** only levels supported by the selected agent are offered.
+2. **Preset** (only for `dsh`): `standard`, `minimal`, `code`, `cordis`, or `custom preset…`.
+3. **Route** (only for `dsh`): `deepseek-official`, `opencode-go`, or `custom…`.
+4. **Model:** live catalog from `pi --list-models` (for `pi`) or `opencode models` (for `dsh:opencode-go`);
+   curated models for other agents; or `custom model…` for freeform text input with interactive fuzzy search.
+5. **Reasoning effort:** only levels supported by the selected agent are offered.
 
 Pressing `Esc` in a sub-menu cancels the selection and returns to the main list;
 `Esc` on the main screen exits without saving changes.
@@ -308,7 +309,7 @@ composition rows by id. Authentication is `DEEPSEEK_API_KEY` from the
 environment.
 
 A model may name the harness provider route in front of it, as
-`dsh:<route>/<model>:<reasoning>`; without one it goes to `deepseek-official`,
+`dsh:<preset>/<route>/<model>:<reasoning>` (e.g. `dsh:standard/deepseek-official/deepseek-v4-flash:high` or `dsh:minimal/opencode-go/deepseek-v4-pro:high`); without preset and route it defaults to `standard` and `deepseek-official`,
 the native DeepSeek API. The route LFI configures beyond that is
 `opencode-go`, which bills through an [OpenCode Zen](https://opencode.ai/docs/zen/)
 Go subscription rather than a DeepSeek key: set `OPENCODE_API_KEY` instead of
