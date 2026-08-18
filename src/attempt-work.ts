@@ -391,6 +391,312 @@ const unresolvedVerificationSummary = (options: {
   ].join("\n");
 };
 
+type ReviewStageResult =
+  | { passed: true }
+  | { passed: false; attempt: Attempt };
+
+/**
+ * Runs the review stage: initial review, remediation loop, and verification.
+ * Returns `{ passed: true }` when the implementation passes review, or
+ * `{ passed: false, attempt }` when the review rejects the work.
+ */
+const runReviewStage = async (options: {
+  task: WorkItem;
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+  key: string;
+  logName: string;
+  config: LfiConfig;
+  gitDirectory: string;
+  language: Language;
+  log: RunLogContext;
+  worker: AgentModel;
+  reviewer: AgentModel;
+  promptTemplates?: PromptTemplates;
+  session: Awaited<ReturnType<typeof openIsolationSession>>;
+}): Promise<ReviewStageResult> => {
+  const { key, logName } = options;
+  const reviewLogName = `${logName}-review`;
+  const findingsPath = resolve(
+    options.log.directory,
+    `${key}-review-findings.json`,
+  );
+  if (pathIsInside(options.worktreePath, findingsPath)) {
+    throw new Error(localize(
+      options.language,
+      "The review findings file must be outside the worktree.",
+      "Файл замечаний ревью должен находиться вне worktree.",
+    ));
+  }
+  await rm(findingsPath, { force: true });
+  const review = await runAgent({
+    agent: options.reviewer.agent,
+    cwd: options.worktreePath,
+    prompt: reviewPrompt(
+      options.baseRef,
+      findingsPath,
+      options.reviewer.agent,
+      options.language,
+      options.promptTemplates?.review.content,
+    ),
+    model: options.reviewer.model,
+    reasoning: options.reviewer.reasoning,
+    gitDirectory: options.gitDirectory,
+    log: options.log,
+    logName: reviewLogName,
+    idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
+    isolationProvider: options.config.ISOLATION_PROVIDER,
+    excludedTools: options.config.EXCLUDED_TOOLS,
+    prefix: `${key}:review`,
+    language: options.language,
+    session: options.session,
+    writableDirectories: [options.log.directory],
+  });
+  if (review.exitCode !== 0 || review.status !== "completed") {
+    return {
+      passed: false,
+      attempt: {
+        task: options.task,
+        accepted: false,
+        summary: localize(
+          options.language,
+          `Review phase failed: ${review.summary}`,
+          `Этап ревью завершился ошибкой: ${review.summary}`,
+        ),
+        worktreePath: options.worktreePath,
+        branch: options.branch,
+        logName: reviewLogName,
+        ...unusableSelection(review, options.reviewer),
+      },
+    };
+  }
+  let findings: ReviewFinding[];
+  try {
+    const findingsText = await readFile(findingsPath, "utf8");
+    findings = parseReviewFindings(findingsText);
+  } catch {
+    return {
+      passed: false,
+      attempt: {
+        task: options.task,
+        accepted: false,
+        summary: localize(
+          options.language,
+          "Review phase failed: the findings file is missing or invalid.",
+          "Этап ревью завершился ошибкой: файл замечаний отсутствует или некорректен.",
+        ),
+        worktreePath: options.worktreePath,
+        branch: options.branch,
+        logName: reviewLogName,
+      },
+    };
+  }
+  await logDowngradedBlockingFindings({
+    findings,
+    language: options.language,
+    log: options.log,
+    logName: reviewLogName,
+  });
+  const blockingFindings = findings.filter(
+    (finding) => finding.severity === "blocking",
+  );
+  if (blockingFindings.length > 0) {
+    let activeBlockingFindings = blockingFindings;
+    if (options.config.MAX_REMEDIATION_ROUNDS === 0) {
+      return {
+        passed: false,
+        attempt: {
+          task: options.task,
+          accepted: false,
+          summary: localize(
+            options.language,
+            `Review phase found blocking findings: ${blockingFindings.length}.`,
+            `Этап ревью выявил блокирующие замечания: ${blockingFindings.length}.`,
+          ),
+          worktreePath: options.worktreePath,
+          branch: options.branch,
+          logName: reviewLogName,
+        },
+      };
+    }
+    for (
+      let round = 1;
+      round <= options.config.MAX_REMEDIATION_ROUNDS;
+      round += 1
+    ) {
+      const targetedFindingsText = JSON.stringify(activeBlockingFindings);
+      const remediationLogName = `${logName}-remediation`;
+      const remediationStart = (await git(
+        options.worktreePath,
+        ["rev-parse", "HEAD"],
+      )).stdout.trim();
+      const remediation = await runAgent({
+        agent: options.worker.agent,
+        cwd: options.worktreePath,
+        prompt: remediationPrompt(
+          targetedFindingsText,
+          options.language,
+          options.worker.agent,
+          options.promptTemplates?.remediation.content,
+        ),
+        model: options.worker.model,
+        reasoning: options.worker.reasoning,
+        gitDirectory: options.gitDirectory,
+        log: options.log,
+        logName: remediationLogName,
+        idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
+        isolationProvider: options.config.ISOLATION_PROVIDER,
+        excludedTools: options.config.EXCLUDED_TOOLS,
+        prefix: `${key}:remediation`,
+        language: options.language,
+        session: options.session,
+      });
+      if (remediation.exitCode !== 0 || remediation.status !== "completed") {
+        return {
+          passed: false,
+          attempt: {
+            task: options.task,
+            accepted: false,
+            summary: localize(
+              options.language,
+              `Remediation phase failed: ${remediation.summary}`,
+              `Этап исправления завершился ошибкой: ${remediation.summary}`,
+            ),
+            worktreePath: options.worktreePath,
+            branch: options.branch,
+            logName: remediationLogName,
+            ...unusableSelection(remediation, options.worker),
+          },
+        };
+      }
+      const remediationEnd = (await git(
+        options.worktreePath,
+        ["rev-parse", "HEAD"],
+      )).stdout.trim();
+      if (remediationEnd !== remediationStart) {
+        return {
+          passed: false,
+          attempt: {
+            task: options.task,
+            accepted: false,
+            summary: localize(
+              options.language,
+              "Remediation phase failed: the remediation session created a commit.",
+              "Этап исправления завершился ошибкой: сессия исправления создала commit.",
+            ),
+            worktreePath: options.worktreePath,
+            branch: options.branch,
+            logName: remediationLogName,
+          },
+        };
+      }
+      await commitWorktreeChanges(
+        options.worktreePath,
+        `fix(lfi): remediate ${options.task.id}`,
+      );
+      const verificationLogName = `${logName}-verification`;
+      const verificationVerdictsPath = resolve(
+        options.log.directory,
+        `${key}-verification-verdicts.json`,
+      );
+      await rm(verificationVerdictsPath, { force: true });
+      const verification = await runAgent({
+        agent: options.reviewer.agent,
+        cwd: options.worktreePath,
+        prompt: reReviewPrompt(
+          options.baseRef,
+          verificationVerdictsPath,
+          targetedFindingsText,
+          options.reviewer.agent,
+          options.language,
+          options.promptTemplates?.["re-review"].content,
+        ),
+        model: options.reviewer.model,
+        reasoning: options.reviewer.reasoning,
+        gitDirectory: options.gitDirectory,
+        log: options.log,
+        logName: verificationLogName,
+        idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
+        isolationProvider: options.config.ISOLATION_PROVIDER,
+        excludedTools: options.config.EXCLUDED_TOOLS,
+        prefix: `${key}:verification`,
+        language: options.language,
+        session: options.session,
+        writableDirectories: [options.log.directory],
+      });
+      if (verification.exitCode !== 0 || verification.status !== "completed") {
+        return {
+          passed: false,
+          attempt: {
+            task: options.task,
+            accepted: false,
+            summary: localize(
+              options.language,
+              `Verification phase failed: ${verification.summary}`,
+              `Этап верификации завершился ошибкой: ${verification.summary}`,
+            ),
+            worktreePath: options.worktreePath,
+            branch: options.branch,
+            logName: verificationLogName,
+            ...unusableSelection(verification, options.reviewer),
+          },
+        };
+      }
+      try {
+        const verdictsText = await readFile(verificationVerdictsPath, "utf8");
+        const verdicts = parseVerificationVerdicts(
+          verdictsText,
+          activeBlockingFindings.length,
+        );
+        const unresolvedFindings = activeBlockingFindings.filter(
+          (_finding, index) => verdicts[index]?.verdict === "unresolved",
+        );
+        if (unresolvedFindings.length > 0) {
+          if (round < options.config.MAX_REMEDIATION_ROUNDS) {
+            activeBlockingFindings = unresolvedFindings;
+            continue;
+          }
+          return {
+            passed: false,
+            attempt: {
+              task: options.task,
+              accepted: false,
+              summary: unresolvedVerificationSummary({
+                findings: activeBlockingFindings,
+                verdicts,
+                rounds: round,
+                language: options.language,
+              }),
+              worktreePath: options.worktreePath,
+              branch: options.branch,
+              logName: verificationLogName,
+            },
+          };
+        }
+      } catch {
+        return {
+          passed: false,
+          attempt: {
+            task: options.task,
+            accepted: false,
+            summary: localize(
+              options.language,
+              "Verification phase failed: the verdicts file is missing, invalid, or does not match the original findings.",
+              "Этап верификации завершился ошибкой: файл вердиктов отсутствует, некорректен или не соответствует исходным замечаниям.",
+            ),
+            worktreePath: options.worktreePath,
+            branch: options.branch,
+            logName: verificationLogName,
+          },
+        };
+      }
+      break;
+    }
+  }
+  return { passed: true };
+};
+
 export const attemptWork = async (options: {
   cwd: string;
   worktreesRoot: string;
@@ -517,6 +823,10 @@ export const attemptWork = async (options: {
                 : {}),
             });
             if (reusedDirtyWorktree) {
+              await commitWorktreeChanges(
+                worktree.path,
+                `feat(lfi): implement ${options.task.id}`,
+              );
               const evaluation = evaluateWorkerResult({
                 processExitCode: 0,
                 status: "completed",
@@ -532,6 +842,28 @@ export const attemptWork = async (options: {
                   logName: "integration",
                   dirtyWorktree: true,
                 };
+              }
+              if (options.config.REVIEW_ENABLED) {
+                const reviewer = resolveReviewerModel(options.config, executionTier);
+                const reviewResult = await runReviewStage({
+                  task: options.task,
+                  worktreePath: worktree.path,
+                  branch: worktree.branch,
+                  baseRef: options.baseRef,
+                  key,
+                  logName,
+                  config: options.config,
+                  gitDirectory: options.gitDirectory,
+                  language: options.language,
+                  log: options.log,
+                  worker: target,
+                  reviewer,
+                  ...(options.promptTemplates
+                    ? { promptTemplates: options.promptTemplates }
+                    : {}),
+                  session,
+                });
+                if (!reviewResult.passed) return reviewResult.attempt;
               }
               return finishAcceptedAttempt({
                 task: options.task,
@@ -602,281 +934,27 @@ export const attemptWork = async (options: {
           };
         }
 
-        if (!options.config.REVIEW_ENABLED) {
-          return finishAcceptedAttempt({
+        if (options.config.REVIEW_ENABLED) {
+          const reviewer = resolveReviewerModel(options.config, executionTier);
+          const reviewResult = await runReviewStage({
             task: options.task,
-            summary: agent.summary,
             worktreePath: worktree.path,
             branch: worktree.branch,
-            cwd: worktree.path,
+            baseRef: options.baseRef,
+            key,
+            logName,
             config: options.config,
             gitDirectory: options.gitDirectory,
             language: options.language,
             log: options.log,
-            logName,
-            baseRef: options.baseRef,
-            ...(options.stateRoot ? { stateRoot: options.stateRoot } : {}),
+            worker: target,
+            reviewer,
             ...(options.promptTemplates
               ? { promptTemplates: options.promptTemplates }
               : {}),
             session,
           });
-        }
-
-        const reviewer = resolveReviewerModel(options.config, executionTier);
-        const reviewLogName = `${logName}-review`;
-        const findingsPath = resolve(
-          options.log.directory,
-          `${key}-review-findings.json`,
-        );
-        if (pathIsInside(worktree.path, findingsPath)) {
-          throw new Error(localize(
-            options.language,
-            "The review findings file must be outside the worktree.",
-            "Файл замечаний ревью должен находиться вне worktree.",
-          ));
-        }
-        await rm(findingsPath, { force: true });
-        const review = await runAgent({
-          agent: reviewer.agent,
-          cwd: worktree.path,
-          prompt: reviewPrompt(
-            options.baseRef,
-            findingsPath,
-            reviewer.agent,
-            options.language,
-            options.promptTemplates?.review.content,
-          ),
-          model: reviewer.model,
-          reasoning: reviewer.reasoning,
-          gitDirectory: options.gitDirectory,
-          log: options.log,
-          logName: reviewLogName,
-          idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
-          isolationProvider: options.config.ISOLATION_PROVIDER,
-          excludedTools: options.config.EXCLUDED_TOOLS,
-          prefix: `${key}:review`,
-          language: options.language,
-          session,
-          writableDirectories: [options.log.directory],
-        });
-        if (review.exitCode !== 0 || review.status !== "completed") {
-          return {
-            task: options.task,
-            accepted: false,
-            summary: localize(
-              options.language,
-              `Review phase failed: ${review.summary}`,
-              `Этап ревью завершился ошибкой: ${review.summary}`,
-            ),
-            worktreePath: worktree.path,
-            branch: worktree.branch,
-            logName: reviewLogName,
-            ...unusableSelection(review, reviewer),
-          };
-        }
-        let findings: ReviewFinding[];
-        let findingsText: string;
-        try {
-          findingsText = await readFile(findingsPath, "utf8");
-          findings = parseReviewFindings(findingsText);
-        } catch {
-          return {
-            task: options.task,
-            accepted: false,
-            summary: localize(
-              options.language,
-              "Review phase failed: the findings file is missing or invalid.",
-              "Этап ревью завершился ошибкой: файл замечаний отсутствует или некорректен.",
-            ),
-            worktreePath: worktree.path,
-            branch: worktree.branch,
-            logName: reviewLogName,
-          };
-        }
-        await logDowngradedBlockingFindings({
-          findings,
-          language: options.language,
-          log: options.log,
-          logName: reviewLogName,
-        });
-        const blockingFindings = findings.filter(
-          (finding) => finding.severity === "blocking",
-        );
-        if (blockingFindings.length > 0) {
-          let activeBlockingFindings = blockingFindings;
-          if (options.config.MAX_REMEDIATION_ROUNDS === 0) {
-            return {
-              task: options.task,
-              accepted: false,
-              summary: localize(
-                options.language,
-                `Review phase found blocking findings: ${blockingFindings.length}.`,
-                `Этап ревью выявил блокирующие замечания: ${blockingFindings.length}.`,
-              ),
-              worktreePath: worktree.path,
-              branch: worktree.branch,
-              logName: reviewLogName,
-            };
-          }
-          for (
-            let round = 1;
-            round <= options.config.MAX_REMEDIATION_ROUNDS;
-            round += 1
-          ) {
-            const targetedFindingsText = JSON.stringify(activeBlockingFindings);
-            const remediationLogName = `${logName}-remediation`;
-            const remediationStart = (await git(
-              worktree.path,
-              ["rev-parse", "HEAD"],
-            )).stdout.trim();
-            const remediation = await runAgent({
-              agent: target.agent,
-              cwd: worktree.path,
-              prompt: remediationPrompt(
-                targetedFindingsText,
-                options.language,
-                target.agent,
-                options.promptTemplates?.remediation.content,
-              ),
-              model: target.model,
-              reasoning: target.reasoning,
-              gitDirectory: options.gitDirectory,
-              log: options.log,
-              logName: remediationLogName,
-              idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
-              isolationProvider: options.config.ISOLATION_PROVIDER,
-              excludedTools: options.config.EXCLUDED_TOOLS,
-              prefix: `${key}:remediation`,
-              language: options.language,
-              session,
-            });
-            if (remediation.exitCode !== 0 || remediation.status !== "completed") {
-              return {
-                task: options.task,
-                accepted: false,
-                summary: localize(
-                  options.language,
-                  `Remediation phase failed: ${remediation.summary}`,
-                  `Этап исправления завершился ошибкой: ${remediation.summary}`,
-                ),
-                worktreePath: worktree.path,
-                branch: worktree.branch,
-                logName: remediationLogName,
-                ...unusableSelection(remediation, target),
-              };
-            }
-            const remediationEnd = (await git(
-              worktree.path,
-              ["rev-parse", "HEAD"],
-            )).stdout.trim();
-            if (remediationEnd !== remediationStart) {
-              return {
-                task: options.task,
-                accepted: false,
-                summary: localize(
-                  options.language,
-                  "Remediation phase failed: the remediation session created a commit.",
-                  "Этап исправления завершился ошибкой: сессия исправления создала commit.",
-                ),
-                worktreePath: worktree.path,
-                branch: worktree.branch,
-                logName: remediationLogName,
-              };
-            }
-            await commitWorktreeChanges(
-              worktree.path,
-              `fix(lfi): remediate ${options.task.id}`,
-            );
-            const verificationLogName = `${logName}-verification`;
-            const verificationVerdictsPath = resolve(
-              options.log.directory,
-              `${key}-verification-verdicts.json`,
-            );
-            await rm(verificationVerdictsPath, { force: true });
-            const verification = await runAgent({
-              agent: reviewer.agent,
-              cwd: worktree.path,
-              prompt: reReviewPrompt(
-                options.baseRef,
-                verificationVerdictsPath,
-                targetedFindingsText,
-                reviewer.agent,
-                options.language,
-                options.promptTemplates?.["re-review"].content,
-              ),
-              model: reviewer.model,
-              reasoning: reviewer.reasoning,
-              gitDirectory: options.gitDirectory,
-              log: options.log,
-              logName: verificationLogName,
-              idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
-              isolationProvider: options.config.ISOLATION_PROVIDER,
-              excludedTools: options.config.EXCLUDED_TOOLS,
-              prefix: `${key}:verification`,
-              language: options.language,
-              session,
-              writableDirectories: [options.log.directory],
-            });
-            if (verification.exitCode !== 0 || verification.status !== "completed") {
-              return {
-                task: options.task,
-                accepted: false,
-                summary: localize(
-                  options.language,
-                  `Verification phase failed: ${verification.summary}`,
-                  `Этап верификации завершился ошибкой: ${verification.summary}`,
-                ),
-                worktreePath: worktree.path,
-                branch: worktree.branch,
-                logName: verificationLogName,
-                ...unusableSelection(verification, reviewer),
-              };
-            }
-            try {
-              const verdictsText = await readFile(verificationVerdictsPath, "utf8");
-              const verdicts = parseVerificationVerdicts(
-                verdictsText,
-                activeBlockingFindings.length,
-              );
-              const unresolvedFindings = activeBlockingFindings.filter(
-                (_finding, index) => verdicts[index]?.verdict === "unresolved",
-              );
-              if (unresolvedFindings.length > 0) {
-                if (round < options.config.MAX_REMEDIATION_ROUNDS) {
-                  activeBlockingFindings = unresolvedFindings;
-                  continue;
-                }
-                return {
-                  task: options.task,
-                  accepted: false,
-                  summary: unresolvedVerificationSummary({
-                    findings: activeBlockingFindings,
-                    verdicts,
-                    rounds: round,
-                    language: options.language,
-                  }),
-                  worktreePath: worktree.path,
-                  branch: worktree.branch,
-                  logName: verificationLogName,
-                };
-              }
-            } catch {
-              return {
-                task: options.task,
-                accepted: false,
-                summary: localize(
-                  options.language,
-                  "Verification phase failed: the verdicts file is missing, invalid, or does not match the original findings.",
-                  "Этап верификации завершился ошибкой: файл вердиктов отсутствует, некорректен или не соответствует исходным замечаниям.",
-                ),
-                worktreePath: worktree.path,
-                branch: worktree.branch,
-                logName: verificationLogName,
-              };
-            }
-            break;
-          }
+          if (!reviewResult.passed) return reviewResult.attempt;
         }
         return finishAcceptedAttempt({
           task: options.task,

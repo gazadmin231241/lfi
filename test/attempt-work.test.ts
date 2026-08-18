@@ -591,7 +591,7 @@ test("a completed review with unparsable findings is a review failure", async ()
   assert.match(result.summary, /Review phase failed: the findings file is missing or invalid/u);
 });
 
-test("reused dirty work enters validation repair without starting a worker", async () => {
+test("reused dirty work enters review and validation repair without starting a worker", async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-reused-dirty-"));
   const worktreesRoot = join(root, ".lfi", "worktrees");
   const worktree = join(worktreesRoot, "lfi-1");
@@ -618,6 +618,12 @@ test("reused dirty work enters validation repair without starting a worker", asy
     `#!/bin/sh
 prompt=$(cat)
 printf 'called\\n' >> "${calls}"
+findings_path=$(printf '%s\\n' "$prompt" | sed -n 's/^Findings file: //p')
+if [ -n "$findings_path" ]; then
+  printf '[]' > "$findings_path"
+  ${codexCompletionEvent("completed", "reviewed")}
+  exit 0
+fi
 if printf '%s' "$prompt" | grep -q 'Validation repair'; then
   printf 'fixed\\n' > validation-fixed.txt
 else
@@ -638,7 +644,7 @@ ${codexCompletionEvent("completed", "resolved existing work")}
         id: "LFI-1",
         number: 1,
         title: "Reuse existing work",
-        sourcePath: ".scratch/[READY] LFI-1 — reuse.md",
+        sourcePath: ".scratch/[READY] LFI-1 \u2014 reuse.md",
         body: "Preserve the existing implementation.",
       },
       config: {
@@ -658,12 +664,19 @@ ${codexCompletionEvent("completed", "resolved existing work")}
       language: "en",
     });
     assert.equal(result.accepted, true, result.summary);
-    assert.equal(await readFile(calls, "utf8"), "called\ncalled\n");
+    // 3 calls: merge resolution, review, validation repair
+    assert.equal(await readFile(calls, "utf8"), "called\ncalled\ncalled\n");
     assert.equal(await readFile(join(worktree, "result.txt"), "utf8"), "combined\n");
     assert.equal(
       await readFile(join(worktree, "validation-fixed.txt"), "utf8"),
       "fixed\n",
     );
+    // Review log must exist, proving review was not skipped
+    const reviewLog = await readFile(
+      join(root, ".lfi", "logs", "LFI-1-review.log"),
+      "utf8",
+    );
+    assert.ok(reviewLog.length > 0, "review log should exist");
   } finally {
     process.env.PATH = originalPath;
   }
@@ -1028,6 +1041,81 @@ ${codexCompletionEvent("completed", "phase completed")}
     assert.match(
       validationLog,
       /validation-step=post-repair; repair-attempt=1/u,
+    );
+    assert.match(validationLog, /validation-final=passed/u);
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});
+
+test("attempt validation repair succeeds when repair does not create code commits", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-attempt-validation-commitless-"));
+  const worktreesRoot = join(root, ".lfi", "worktrees");
+  const tools = join(root, "tools");
+  const logs = join(root, ".lfi", "logs");
+  const calls = join(root, "codex-calls");
+  await mkdir(tools);
+  const git = async (cwd: string, ...args: string[]) => {
+    const result = await runCommand("git", args, { cwd });
+    assert.equal(result.exitCode, 0, result.stderr);
+  };
+  await git(root, "init", "-b", "main");
+  await git(root, "config", "user.name", "LFI Test");
+  await git(root, "config", "user.email", "lfi@example.test");
+  await writeFile(join(root, ".gitignore"), "ignored-env.txt\n");
+  await writeFile(join(root, "README.md"), "base\n");
+  await git(root, "add", ".");
+  await git(root, "commit", "-m", "test: initialize repository");
+  await writeFile(
+    join(tools, "codex"),
+    `#!/bin/sh
+prompt=$(cat)
+call=1
+if [ -f "${calls}" ]; then call=$(( $(wc -l < "${calls}") + 1 )); fi
+printf '%s\n' "$call" >> "${calls}"
+if [ "$call" -eq 1 ]; then
+  printf 'implemented\n' > implemented.txt
+elif [ "$call" -eq 2 ]; then
+  findings_path=$(printf '%s\n' "$prompt" | sed -n 's/^Findings file: //p')
+  printf '[]' > "$findings_path"
+else
+  printf 'environment ready\n' > ignored-env.txt
+fi
+${codexCompletionEvent("completed", "phase completed")}
+`,
+  );
+  await chmod(join(tools, "codex"), 0o755);
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${tools}:${originalPath ?? ""}`;
+  try {
+    const result = await attemptWork({
+      cwd: root,
+      worktreesRoot,
+      baseRef: "main",
+      task: {
+        id: "LFI-9",
+        number: 9,
+        title: "Repair persistent validation without commit",
+        sourcePath: ".scratch/[READY] LFI-9 — repair.md",
+        body: "Create implemented.txt.",
+      },
+      config: {
+        ...DEFAULT_CONFIG,
+        ISOLATION_PROVIDER: "none",
+        VALIDATION_REPAIR_ATTEMPTS: 1,
+        VALIDATE_COMMAND: "test -f ignored-env.txt",
+      },
+      gitDirectory: join(root, ".git"),
+      log: { directory: logs, startedAt: new Date().toISOString(), iteration: 1 },
+      taskTemplate: "Implement {{TASK_ID}}.",
+      language: "en",
+    });
+
+    assert.equal(result.accepted, true, result.summary);
+    assert.equal(await readFile(calls, "utf8"), "1\n2\n3\n");
+    const validationLog = await readFile(
+      join(logs, "LFI-9-validation.log"),
+      "utf8",
     );
     assert.match(validationLog, /validation-final=passed/u);
   } finally {
