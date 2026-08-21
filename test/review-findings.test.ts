@@ -120,12 +120,6 @@ test("review findings reject unknown shapes", () => {
     { axis: "quality", severity: "blocking", description: "Unknown axis." },
     { axis: "spec", severity: "warning", description: "Unknown severity." },
     { axis: "spec", severity: "blocking", description: 42 },
-    {
-      axis: "spec",
-      severity: "blocking",
-      description: "Unexpected field.",
-      file: "src/example.ts",
-    },
   ];
 
   for (const finding of invalidFindings) {
@@ -136,4 +130,26 @@ test("review findings reject unknown shapes", () => {
   }
   assert.throws(() => parseReviewFindings("{}"), /Invalid review findings/u);
   assert.throws(() => parseReviewFindings("not json"), /Invalid review findings/u);
+});
+
+test("review findings ignore extra fields from the agent", () => {
+  assert.deepEqual(
+    parseReviewFindings(JSON.stringify([
+      {
+        axis: "standards",
+        severity: "advisory",
+        category: "duplicated-code",
+        description: "Repeated sql<T> casts.",
+        file: "src/services/admin/task-board.ts",
+        line: 131,
+      },
+    ])),
+    [
+      {
+        axis: "standards",
+        severity: "advisory",
+        description: "Repeated sql<T> casts.",
+      },
+    ],
+  );
 });

@@ -20,6 +20,11 @@ import {
   completeReviewWithNoFindings,
   piCompletionEvent,
 } from "./helpers/agent-events.js";
+import { useFixtureSkillRoot } from "./support.js";
+
+// Prompt rendering inlines skill bodies, so stock templates need a skill root
+// that does not depend on what this machine has installed.
+useFixtureSkillRoot();
 
 const initializeRoutingRepository = async (options: {
   tasks: Array<{ id: number; tier?: ExecutionTier }>;

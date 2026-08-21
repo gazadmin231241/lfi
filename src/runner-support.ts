@@ -18,6 +18,11 @@ import {
   type ResolvedPromptTemplate,
 } from "./prompts.js";
 import { runProjectCommand } from "./project-command.js";
+import {
+  recordAgentRun,
+  type RunMetrics,
+  type StageLabel,
+} from "./run-metrics.js";
 import type { IsolationSession } from "./isolation-provider.js";
 import {
   recoverValidation,
@@ -56,6 +61,11 @@ export const mergeWithAgent = async (options: {
   allowedPaths?: readonly string[];
   promptTemplate?: ResolvedPromptTemplate;
   commitMessage?: string;
+  requireCommit?: boolean;
+  /** Where this invocation is booked; omit to leave it unmeasured. */
+  metrics?: RunMetrics;
+  taskId?: string;
+  stage?: StageLabel;
 }): Promise<string> => {
   const startingHead = (await git(options.cwd, ["rev-parse", "HEAD"])).stdout.trim();
   const unmerged = (
@@ -84,13 +94,15 @@ export const mergeWithAgent = async (options: {
   const result = await runAgent({
     agent: resolveIntegrationModel(options.config).agent,
     cwd: options.cwd,
-    prompt: mergerPrompt(
-      options.context,
-      resolveIntegrationModel(options.config).agent,
-      options.language,
-      options.allowedPaths,
-      options.promptTemplate?.content,
-    ),
+    prompt: mergerPrompt({
+      context: options.context,
+      agent: resolveIntegrationModel(options.config).agent,
+      language: options.language,
+      ...(options.allowedPaths ? { allowedPaths: options.allowedPaths } : {}),
+      ...(options.promptTemplate
+        ? { template: options.promptTemplate.content }
+        : {}),
+    }),
     model: resolveIntegrationModel(options.config).model,
     reasoning: options.config.MERGER_REASONING_EFFORT,
     gitDirectory: options.gitDirectory,
@@ -102,6 +114,15 @@ export const mergeWithAgent = async (options: {
     prefix: "merge",
     language: options.language,
   });
+  if (options.taskId !== undefined) {
+    recordAgentRun(options.metrics, {
+      taskId: options.taskId,
+      stage: options.stage ?? "merge",
+      agent: resolveIntegrationModel(options.config).agent,
+      model: resolveIntegrationModel(options.config).model,
+      result,
+    });
+  }
   if (result.exitCode === 0 && result.status === "completed") {
     for (const path of unmerged) {
       const current = await gitResult(options.cwd, [
@@ -160,10 +181,11 @@ export const mergeWithAgent = async (options: {
   const endingHead = (await git(options.cwd, ["rev-parse", "HEAD"])).stdout.trim();
   const clean =
     (await git(options.cwd, ["status", "--porcelain"])).stdout.trim() === "";
+  const commitRequired = options.requireCommit ?? unmerged.length > 0;
   if (
     result.exitCode !== 0 ||
     result.status !== "completed" ||
-    startingHead === endingHead ||
+    (commitRequired && startingHead === endingHead) ||
     !clean
   ) {
     throw new Error(
@@ -264,6 +286,7 @@ export const validateIntegration = async (options: {
   };
   const diagnostic = await recoverValidation({
     command: options.config.VALIDATE_COMMAND,
+    language: options.language,
     retryCount: options.config.VALIDATION_RETRY_COUNT,
     repairAttempts: options.phase === "combined"
       ? options.config.VALIDATION_REPAIR_ATTEMPTS

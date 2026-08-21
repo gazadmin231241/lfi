@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   applyBindingsToConfig,
+  BINDING_KEYS,
   createInitialPickerState,
   DSH_PRESETS,
   DSH_ROUTES,
@@ -72,6 +73,7 @@ test("resolveBindingInheritance resolves explicit values without inheritance mar
     deep: "codex:gpt-5.6-sol:high",
     merger: "codex:gpt-5.6-terra:medium",
     reviewer: "codex:gpt-5.6-terra:medium",
+    verifier: "",
   };
 
   const defaultResolved = resolveBindingInheritance(bindings, "DEFAULT", "en");
@@ -91,6 +93,7 @@ test("resolveBindingInheritance resolves empty tier to DEFAULT in English and Ru
     deep: "",
     merger: "",
     reviewer: "",
+    verifier: "",
   };
 
   const lightEn = resolveBindingInheritance(bindings, "light", "en");
@@ -110,6 +113,7 @@ test("resolveBindingInheritance resolves empty merger to standard and reviewer t
     deep: "",
     merger: "",
     reviewer: "",
+    verifier: "",
   };
 
   const merger = resolveBindingInheritance(bindings, "merger", "en");
@@ -129,6 +133,7 @@ test("resolveBindingInheritance resolves empty merger and reviewer through stand
     deep: "",
     merger: "",
     reviewer: "",
+    verifier: "",
   };
 
   const merger = resolveBindingInheritance(bindings, "merger", "en");
@@ -144,6 +149,7 @@ test("formatBindingLine formats resolved and inherited strings matching specific
     deep: "codex:gpt-5.6-sol:high",
     merger: "",
     reviewer: "",
+    verifier: "",
   };
 
   assert.equal(
@@ -654,11 +660,11 @@ test("selecting Done on main screen returns done with final bindings", () => {
     "en",
   );
 
-  // Move to Done item (index 6)
-  for (let i = 0; i < 6; i++) {
+  // Move to the Done item, one row past the last binding
+  for (let i = 0; i < BINDING_KEYS.length; i++) {
     state = nextState(state, { name: "down" });
   }
-  assert.equal(state.cursor, 6);
+  assert.equal(state.cursor, BINDING_KEYS.length);
 
   const result = handlePickerKey(state, { name: "return" });
   assert.equal(result.type, "done");
@@ -675,6 +681,7 @@ test("applyBindingsToConfig sets model keys and synchronizes reasoning effort ke
     deep: "codex:gpt-5.6-sol:high",
     merger: "codex:gpt-5.6-terra:xhigh",
     reviewer: "",
+    verifier: "",
   };
 
   const updated = applyBindingsToConfig(DEFAULT_CONFIG, bindings);
@@ -701,6 +708,7 @@ test("applyBindingsToConfig synchronizes reasoning to DEFAULT when standard is e
     deep: "",
     merger: "",
     reviewer: "",
+    verifier: "",
   };
 
   const updated = applyBindingsToConfig(DEFAULT_CONFIG, bindings);
@@ -852,8 +860,8 @@ test("runModelBindingPicker preloads the pi catalog once when it opens", async (
   input.emit("keypress", "", { name: "return" });
 
   // Back on main screen: cursor is 0 (DEFAULT).
-  // Move to Done (cursor 6) and press return.
-  for (let i = 0; i < 6; i++) {
+  // Move to Done (one row past the last binding) and press return.
+  for (let i = 0; i < BINDING_KEYS.length; i++) {
     input.emit("keypress", "", { name: "down" });
   }
   input.emit("keypress", "", { name: "return" });
@@ -895,7 +903,7 @@ test("a preloaded catalog is adopted without running any command", async () => {
   await new Promise((resolve) => setTimeout(resolve, 10));
   input.emit("keypress", "", { name: "return" }); // model
   input.emit("keypress", "", { name: "return" }); // reasoning
-  for (let i = 0; i < 6; i++) input.emit("keypress", "", { name: "down" });
+  for (let i = 0; i < BINDING_KEYS.length; i++) input.emit("keypress", "", { name: "down" });
   input.emit("keypress", "", { name: "return" });
 
   const result = await settledBindings(promise);
@@ -1212,7 +1220,7 @@ test("runModelBindingPicker falls back to manual model input with explanation wh
   input.emit("keypress", "", { name: "return" });
 
   // Done
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < BINDING_KEYS.length; i++) {
     input.emit("keypress", "", { name: "down" });
   }
   input.emit("keypress", "", { name: "return" });

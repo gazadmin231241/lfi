@@ -23,7 +23,11 @@ import {
   codexCompletionEvent,
   completeReviewWithNoFindings,
 } from "./helpers/agent-events.js";
-import { fakeIsolationExecutable } from "./support.js";
+import { fakeIsolationExecutable, useFixtureSkillRoot } from "./support.js";
+
+// Prompt rendering inlines skill bodies, so stock templates need a skill root
+// that does not depend on what this machine has installed.
+useFixtureSkillRoot();
 
 const addOrigin = async (
   git: (...args: string[]) => Promise<void>,

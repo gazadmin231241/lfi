@@ -9,7 +9,11 @@ import { integrateAttempts } from "../src/integration.js";
 import { runCommand } from "../src/process.js";
 import { mergeWithAgent } from "../src/runner-support.js";
 import { codexCompletionEvent } from "./helpers/agent-events.js";
-import { fakeIsolationExecutable } from "./support.js";
+import { fakeIsolationExecutable, useFixtureSkillRoot } from "./support.js";
+
+// Prompt rendering inlines skill bodies, so stock templates need a skill root
+// that does not depend on what this machine has installed.
+useFixtureSkillRoot();
 
 const conflictedRepository = async (
   codexBody: string,
@@ -568,7 +572,10 @@ test("integration refuses delivery when accepted work was not recorded as done",
   );
 });
 
-test("integration refuses delivery when the local branch cannot fast-forward", async () => {
+// A base branch that merely moved ahead is now relocated onto and delivered
+// (see test/integration-relocate.test.ts); delivery is still refused when the
+// host worktree itself blocks the update, which relocation cannot fix.
+test("integration refuses delivery when the host worktree blocks the fast-forward", async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-host-update-"));
   const worktreesRoot = join(root, ".lfi", "worktrees");
   const logs = join(root, ".lfi", "logs");
@@ -642,6 +649,8 @@ test("integration refuses delivery when the local branch cannot fast-forward", a
         await writeFile(join(root, "host.txt"), "host\n");
         await git("add", "host.txt");
         await git("commit", "-m", "test: advance host branch");
+        // An untracked file stands where the update must write.
+        await writeFile(join(root, "worker.txt"), "local edit\n");
       },
     });
 

@@ -13,6 +13,11 @@ import {
   codexCompletionEvent,
   completeReviewWithNoFindings,
 } from "./helpers/agent-events.js";
+import { useFixtureSkillRoot } from "./support.js";
+
+// Prompt rendering inlines skill bodies, so stock templates need a skill root
+// that does not depend on what this machine has installed.
+useFixtureSkillRoot();
 
 test("a completed execution is committed and reviewed in a fresh session", async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-reviewed-attempt-"));
@@ -108,7 +113,11 @@ ${codexCompletionEvent("completed", "implemented task")}
     assert.match(invocationArgs, /model_reasoning_effort="high"/u);
     assert.equal(await git(worktree, "rev-list", "--count", "main..HEAD"), "1");
     const reviewPrompt = await readFile(`${prompts}.2`, "utf8");
-    assert.match(reviewPrompt, /CUSTOM REVIEW for main via \$code-review/u);
+    // LFI inlines the skill body itself; the body comes from the fixture skill
+    // root this file installs, not from the developer's ~/.agents/skills.
+    assert.match(reviewPrompt, /CUSTOM REVIEW for main via <skill name="code-review" location="/u);
+    assert.match(reviewPrompt, /Fixture body for code-review\./u);
+    assert.doesNotMatch(reviewPrompt, /\{\{SKILL:/u);
     const findingsPath = /^Findings file: (.+)$/mu.exec(reviewPrompt)?.[1];
     assert.ok(findingsPath);
     assert.equal(findingsPath.startsWith(`${worktree}/`), false);

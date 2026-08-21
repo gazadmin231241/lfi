@@ -1,12 +1,12 @@
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
 import { dshProfileName } from "./agent-provider.js";
 import { configuredAgents, DEFAULT_CONFIG, type LfiConfig } from "./config.js";
 import { DSH_VERSION, dshProfileStatus, dshVersion } from "./dsh-profile.js";
 import { runCommand } from "./process.js";
 import { localize, type Language } from "./i18n.js";
+import { skillRootPath } from "./skills.js";
 
 export interface DoctorCheck {
   name: string;
@@ -91,7 +91,7 @@ export const runDoctor = async (
   const skillChecks = agents.has("codex")
     ? await Promise.all(
         requiredSkills.map(async (skill) => {
-          const directory = join(homedir(), ".agents", "skills", skill);
+          const directory = join(skillRootPath(), skill);
           const [hasSkill, hasMetadata] = await Promise.all([
             exists(join(directory, "SKILL.md")),
             exists(join(directory, "agents", "openai.yaml")),
@@ -102,10 +102,10 @@ export const runDoctor = async (
             detail: hasSkill && !hasMetadata
               ? localize(
                   language,
-                  `${join("~/.agents/skills", skill)} is missing agents/openai.yaml`,
-                  `в ${join("~/.agents/skills", skill)} отсутствует agents/openai.yaml`,
+                  `${directory} is missing agents/openai.yaml`,
+                  `в ${directory} отсутствует agents/openai.yaml`,
                 )
-              : join("~/.agents/skills", skill),
+              : directory,
             required: true,
           };
         }),

@@ -65,6 +65,19 @@ export const gitCommonDirectory = async (cwd: string): Promise<string> => {
 const worktreeSetupMarker = (worktreePath: string): string =>
   `${worktreePath}.setup-complete`;
 
+/**
+ * Whether `WORKTREE_SETUP_COMMAND` has already completed successfully for
+ * this worktree. Callers that run the setup command themselves (e.g. inside
+ * an isolation session) use this to decide whether a reused worktree still
+ * needs it, instead of only checking whether the worktree was just created.
+ */
+export const worktreeSetupComplete = (worktreePath: string): Promise<boolean> =>
+  exists(worktreeSetupMarker(worktreePath));
+
+/** Record that `WORKTREE_SETUP_COMMAND` has completed for this worktree. */
+export const markWorktreeSetupComplete = (worktreePath: string): Promise<void> =>
+  writeFile(worktreeSetupMarker(worktreePath), "");
+
 export const ensureTaskWorktree = async (options: {
   repoRoot: string;
   worktreesRoot: string;
@@ -90,7 +103,7 @@ export const ensureTaskWorktree = async (options: {
         `Worktree setup failed:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
       );
     }
-    await writeFile(worktreeSetupMarker(path), "");
+    await markWorktreeSetupComplete(path);
   };
   if (await exists(path)) {
     // A worktree without the marker was left behind by a failed setup (or the

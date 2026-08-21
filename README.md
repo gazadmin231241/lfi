@@ -215,11 +215,35 @@ The following settings are in `.lfi/config.env`:
   than or equal to zero. Zero stops after the first blocking review; a positive
   value is the remediation-attempt ceiling. Verification asks only whether
   each original blocker was resolved; it cannot introduce new findings.
+- `LIGHT_TIER_REVIEW=full` by default, which keeps the current behaviour: a
+  `Tier: light` task goes through the same review, remediation, and
+  verification cycle as every other tier. Set it to `advisory` to review light
+  tasks without ever remediating them - blocking findings are kept as advisory
+  notes, recorded in the run log and printed under the task, and the task is
+  accepted. Set it to `off` to skip the review stage for light tasks entirely.
+  Only `Tier: light` tasks are affected; `standard` and `deep` always take the
+  full cycle. Whenever a light task takes the lightened path, LFI prints which
+  path it took and which blocking findings were left unaddressed, so the lower
+  bar stays visible.
 - `VALIDATE_COMMAND` defaults to empty. An empty command disables the validation
   phase; otherwise its command is run at the existing validation gates. This
   switch is independent of `REVIEW_ENABLED`: disabling review does not disable
   validation. A normal `lfi run` requires a validation command before agents
   start.
+- `TASK_VALIDATE_COMMAND` defaults to empty, and an empty value runs
+  `VALIDATE_COMMAND` at the per-task gate, so an existing configuration keeps
+  working unchanged. When set, it replaces `VALIDATE_COMMAND` for the per-task
+  gate only; integration keeps running `VALIDATE_COMMAND` over the merged
+  result. Use it when the project owns a cheaper check that knows the range a
+  task changed, instead of paying for the full repository run twice. The value
+  may contain `{{BASE_REF}}` (the ref the task branched from) and `{{HEAD}}`
+  (the commit being validated); both are substituted immediately before the
+  command runs, and a value without placeholders is run as written.
+- `WORKTREE_SETUP_COMMAND` defaults to empty. When set, it runs once to prepare
+  a task's worktree (e.g. installing dependencies) before the agent starts,
+  and again if that worktree is later reused but never finished setup
+  successfully. It must be idempotent - LFI may run it more than once against
+  the same worktree.
 - `VALIDATION_RETRY_COUNT=1` retries a failed validation command before a model
   is involved. A successful retry is accepted and remains visible in the log.
 - `VALIDATION_REPAIR_ATTEMPTS=2` bounds model-driven validation repair. After
@@ -238,6 +262,18 @@ The following settings are in `.lfi/config.env`:
 `REVIEW_ENABLED` must be exactly `true` or `false`. Invalid values, negative or
 fractional remediation rounds, and other invalid configuration values are
 reported before agents start.
+
+### Environment variables
+
+Everything project-specific lives in `.lfi/config.env`. One setting is a
+property of the machine instead and is read from the environment:
+
+- `LFI_SKILL_ROOT` — the directory holding the installed skills. It defaults to
+  `~/.agents/skills`. Most machines never need it. Set it when the skills live
+  somewhere else - a shared or read-only checkout, a home directory that is not
+  where the skills are kept, or a throwaway root you want a single run to use.
+  `lfi init`, `lfi doctor`, and the `{{SKILL:…}}` inlining in prompt templates
+  all read from the same root, so one value covers every command.
 
 ## Safety and completion
 
@@ -284,7 +320,12 @@ against a catalog. `claude` and `dsh` support every reasoning level except
 refuses under root — keep `ISOLATION_PROVIDER=local`, or run the container as
 a non-root user. `MERGER_MODEL` is independent and falls
 back through `STANDARD_MODEL`, then `DEFAULT_MODEL`. `REVIEWER_MODEL` is
-independent and falls back to the worker resolution when unset. If an agent rejects an
+independent and falls back to the worker resolution when unset.
+`VERIFIER_MODEL` (with `VERIFIER_REASONING_EFFORT`) selects the model for the
+verification pass that re-checks remediated findings; empty, it inherits
+`REVIEWER_MODEL`, so the default behaviour is unchanged. Verification only
+answers "resolved / unresolved" for findings review already stated, so a
+cheaper model there lowers the load review itself needs. If an agent rejects an
 explicitly configured worker model, LFI logs it, does not silently substitute
 another model, skips remaining tasks using that agent-model pair for that run,
 and continues other tiers.

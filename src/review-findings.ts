@@ -23,22 +23,16 @@ const parseFinding = (value: unknown): ReviewFinding => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw invalidFindings();
   }
-  const keys = Object.keys(value);
-  const hasFailureScenario = "failureScenario" in value;
   if (
-    keys.length !== (hasFailureScenario ? 4 : 3) ||
-    !keys.includes("axis") ||
-    !keys.includes("severity") ||
-    !keys.includes("description") ||
     !("axis" in value) ||
     !("severity" in value) ||
-    !("description" in value) ||
-    (hasFailureScenario && !keys.includes("failureScenario"))
+    !("description" in value)
   ) {
     throw invalidFindings();
   }
   const { axis, severity, description } = value;
-  const failureScenario = "failureScenario" in value
+  const hasFailureScenario = "failureScenario" in value;
+  const failureScenario = hasFailureScenario
     ? value.failureScenario
     : undefined;
   if (

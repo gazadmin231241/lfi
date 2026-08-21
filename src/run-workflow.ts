@@ -25,8 +25,9 @@ import {
   loadPromptTemplates,
   validatePromptTemplates,
 } from "./prompts.js";
-import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportUnavailableModelSkip } from "./run-display.js";
+import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
 import { saveRunSummary } from "./run-history.js";
+import { createRunMetrics } from "./run-metrics.js";
 import { listWork } from "./run-source.js";
 import type { Attempt } from "./runner-types.js";
 import {
@@ -35,6 +36,19 @@ import {
 } from "./runner-support.js";
 import { installedSkillNames } from "./skills.js";
 import { loadReconciledLocalTracker } from "./tracker-files.js";
+
+// The first of the given attempts reporting the provider's usage allowance
+// exhausted, or undefined when none did. Applied to each attempt as it
+// finishes, so the stage stops handing out work the moment one reports the
+// limit. Exported so the stop policy is testable against fixture attempts.
+export const detectProviderLimitStop = (
+  attempts: readonly Attempt[],
+): { taskId: string; resetHint: string | undefined } | undefined => {
+  const hit = attempts.find((attempt) => attempt.providerLimitReached);
+  return hit
+    ? { taskId: hit.task.id, resetHint: hit.providerLimitResetHint }
+    : undefined;
+};
 
 export const runLfi = async (
   cwd: string,
@@ -114,12 +128,19 @@ export const runLfi = async (
     );
   }
   const currentStatePath = join(stateRoot, "current-run.json");
+  // One collector per run: every agent invocation of every task books its
+  // usage and duration here, and the run summary is its report.
+  const metrics = createRunMetrics(runId);
   const completed = new Set<string>();
   const attempted = new Map<string, string>();
   const validationPending = new Set<string>();
   const warnedMissingTier = new Set<string>();
   const unavailableModels = new Set<string>();
   const reportedUnavailableTasks = new Set<string>();
+  // Once any stage reports the provider's usage allowance is exhausted,
+  // further attempts on it are guaranteed to fail the same way; the run
+  // finishes delivering what this stage already accepted, then stops.
+  let providerLimitStop: { taskId: string; resetHint: string | undefined } | undefined;
   let iterations = 0;
   const branch = config.BASE_BRANCH;
   const baseRef = branch;
@@ -146,6 +167,11 @@ export const runLfi = async (
     );
   }
   for (const message of startupErrors) output.error(message);
+  const stopIfProviderLimitReached = (): boolean => {
+    if (!providerLimitStop) return false;
+    reportProviderLimitStop(output, language, providerLimitStop.resetHint);
+    return true;
+  };
   try {
     for (let stage = 1; stage <= config.MAX_STAGES; stage++) {
       const candidates = await listWork(cwd, completed, selectedIds);
@@ -240,6 +266,7 @@ export const runLfi = async (
             promptTemplates,
             language,
             stateRoot,
+            metrics,
           });
           if (attempt.unavailableModel) {
             unavailableModels.add(agentModelKey(attempt.unavailableModel));
@@ -257,8 +284,14 @@ export const runLfi = async (
                   ),
             );
           }
+          // Recorded the moment the attempt reports it rather than after the
+          // whole batch: the stop signal below reads this, so the tasks still
+          // queued in this same stage never start an attempt that is certain
+          // to fail the same way.
+          providerLimitStop ??= detectProviderLimitStop([attempt]);
           return attempt;
         },
+        () => providerLimitStop !== undefined,
       );
       for (const attempt of attempts) {
         attempted.set(attempt.task.id, attempt.summary);
@@ -272,7 +305,10 @@ export const runLfi = async (
         );
       }
       const accepted = attempts.filter((attempt) => attempt.accepted);
-      if (accepted.length === 0) continue;
+      if (accepted.length === 0) {
+        if (stopIfProviderLimitReached()) break;
+        continue;
+      }
       try {
         printIntegrationStarted(
           output,
@@ -294,6 +330,7 @@ export const runLfi = async (
           gitDirectory,
           language,
           promptTemplates,
+          metrics,
           onValidationStarted: () => printValidationStarted(output, language),
           beforeDelivery: (integrationPath) =>
             recordLocalCompletion(integrationPath, accepted),
@@ -338,6 +375,7 @@ export const runLfi = async (
         for (const attempt of accepted) attempted.set(attempt.task.id, reason);
         break;
       }
+      if (stopIfProviderLimitReached()) break;
       if (isShutdownRequested()) {
         throw new Error(localize(language, "Interrupted", "Выполнение прервано"));
       }
@@ -368,6 +406,10 @@ export const runLfi = async (
       completed: [...completed],
       unresolved: unresolved.map(([id, reason]) => ({ id, reason })),
       finishedAt: new Date().toISOString(),
+      metrics: metrics.report(),
+      // A machine-readable marker for why the run stopped early, distinct
+      // from the free-text reason attached to the task in `unresolved`.
+      ...(providerLimitStop ? { providerLimitReached: providerLimitStop } : {}),
     };
     await saveRunSummary(stateRoot, runId, summary);
     await printRunSummary(
@@ -377,6 +419,7 @@ export const runLfi = async (
       unresolved,
       logsRoot,
       validationPending,
+      summary.metrics,
     );
     await rm(currentStatePath, { force: true });
     await loadReconciledLocalTracker(join(cwd, ".scratch"));

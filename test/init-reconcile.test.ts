@@ -14,8 +14,13 @@ import {
   defaultMergePrompt,
   defaultReviewPrompt,
   defaultTaskPrompt,
-  legacyDefaultTaskPrompts,
 } from "../src/prompts.js";
+
+// A superseded stock task prompt, quoted verbatim as a fixture. prompts.ts
+// only keeps a hash of this text (see legacyDefaultTaskPromptHashes there),
+// so the literal has to live here to exercise the upgrade path end to end.
+const supersededStockTaskPrompt =
+  "Приступай к реализации: {{TASK_ID}}\n\nИспользуй {{SKILL:implement}}.\n\nВсе необходимые локальные изменения в рамках задачи заранее разрешены. Работай только в текущем worktree. Production deploy и SSH запрещены.\n";
 
 test("repeated init localizes stock templates and adds missing config settings", async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-init-reconcile-"));
@@ -60,7 +65,7 @@ test("repeated init upgrades a superseded stock task prompt", async () => {
   await writeFile(join(lfiRoot, "config.env"), "BASE_BRANCH=main\n");
   await writeFile(
     join(lfiRoot, "prompts", "task.md"),
-    legacyDefaultTaskPrompts[0] ?? "",
+    supersededStockTaskPrompt,
   );
 
   await initializeProject({ cwd: root, language: "ru", yes: true });
@@ -185,12 +190,13 @@ test("advancedSettingsOptions lists all settings with hints in Russian and Engli
   };
 
   const ru = advancedSettingsOptions(config, "ru");
-  assert.equal(ru.length, 8);
+  assert.equal(ru.length, 9);
   assert.deepEqual(
     ru.map((o) => o.value),
     [
       "baseBranch",
       "validateCommand",
+      "taskValidateCommand",
       "worktreeSetupCommand",
       "maxParallel",
       "maxStages",
@@ -201,12 +207,12 @@ test("advancedSettingsOptions lists all settings with hints in Russian and Engli
   );
   assert.equal(ru[0]?.label, "Основная ветка");
   assert.equal(ru[0]?.hint, "[develop]");
-  assert.equal(ru[6]?.label, "Провайдер изоляции");
-  assert.equal(ru[6]?.hint, "[local]");
-  assert.equal(ru[7]?.label, "Назад");
+  assert.equal(ru[7]?.label, "Провайдер изоляции");
+  assert.equal(ru[7]?.hint, "[local]");
+  assert.equal(ru[8]?.label, "Назад");
 
   const en = advancedSettingsOptions(config, "en");
   assert.equal(en[0]?.label, "Base branch");
   assert.equal(en[0]?.hint, "[develop]");
-  assert.equal(en[7]?.label, "Back");
+  assert.equal(en[8]?.label, "Back");
 });

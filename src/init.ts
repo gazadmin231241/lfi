@@ -36,8 +36,13 @@ import {
   defaultReReviewPrompt,
   defaultReviewPrompt,
   defaultTaskPrompt,
-  legacyDefaultReReviewPrompts,
-  legacyDefaultTaskPrompts,
+  hashPromptText,
+  isKnownStockPromptText,
+  stockMergePromptHashes,
+  stockRemediationPromptHashes,
+  stockReReviewPromptHashes,
+  stockReviewPromptHashes,
+  stockTaskPromptHashes,
 } from "./prompts.js";
 import { configureLocalTracker } from "./local-setup.js";
 import { scaffoldWorkerDockerfile } from "./worker-image.js";
@@ -68,6 +73,7 @@ const DEFAULT_PRESET_BINDINGS: ModelBindings = {
   deep: "codex:gpt-5.6-sol:medium",
   merger: "",
   reviewer: "",
+  verifier: "",
 };
 
 const exists = async (path: string) =>
@@ -76,11 +82,13 @@ const exists = async (path: string) =>
     () => false,
   );
 
-const stockTaskPrompts: readonly string[] = [
-  defaultTaskPrompt("en"),
-  defaultTaskPrompt("ru"),
-  ...legacyDefaultTaskPrompts,
-];
+const stockPromptHashesByFilename: Record<string, ReadonlySet<string>> = {
+  "task.md": stockTaskPromptHashes,
+  "review.md": stockReviewPromptHashes,
+  "remediation.md": stockRemediationPromptHashes,
+  "re-review.md": stockReReviewPromptHashes,
+  "merge.md": stockMergePromptHashes,
+};
 
 const writeDefaultPromptTemplates = async (
   lfiRoot: string,
@@ -100,25 +108,17 @@ const writeDefaultPromptTemplates = async (
     const path = join(promptsDirectory, filename);
     if (filename === "task.md" && legacyTaskPromptExists && !(await exists(path))) {
       const legacy = await readFile(join(lfiRoot, "task-prompt.md"), "utf8");
-      const isStock = stockTaskPrompts.includes(legacy);
+      const isStock = isKnownStockPromptText(stockTaskPromptHashes, legacy);
       if (!isStock) return false;
     }
     if (await exists(path)) {
       const current = await readFile(path, "utf8");
-      const stock = filename === "task.md"
-        ? stockTaskPrompts
-        : filename === "review.md"
-          ? [defaultReviewPrompt("en"), defaultReviewPrompt("ru")]
-          : filename === "remediation.md"
-            ? [defaultRemediationPrompt("en"), defaultRemediationPrompt("ru")]
-            : filename === "re-review.md"
-              ? [
-                  defaultReReviewPrompt("en"),
-                  defaultReReviewPrompt("ru"),
-                  ...legacyDefaultReReviewPrompts,
-                ]
-              : [defaultMergePrompt("en"), defaultMergePrompt("ru")];
-      if (!stock.includes(current) || current === content) return false;
+      const stock = stockPromptHashesByFilename[filename];
+      if (
+        stock === undefined ||
+        !isKnownStockPromptText(stock, current) ||
+        current === content
+      ) return false;
       await writeFile(path, content);
       return true;
     }
@@ -259,6 +259,13 @@ export const askAdvanced = async (
     label("Validation command", "Команда проверки"),
     config.VALIDATE_COMMAND,
   );
+  const taskValidateCommand = await ask(
+    label(
+      "Task validation command (empty: use the validation command)",
+      "Команда проверки задачи (пусто — команда проверки)",
+    ),
+    config.TASK_VALIDATE_COMMAND,
+  );
   const worktreeSetupCommand = await ask(
     label("Worktree setup command", "Команда подготовки worktree"),
     config.WORKTREE_SETUP_COMMAND,
@@ -282,6 +289,9 @@ export const askAdvanced = async (
     ...config,
     ...(baseBranch === undefined ? {} : { BASE_BRANCH: baseBranch }),
     ...(validateCommand === undefined ? {} : { VALIDATE_COMMAND: validateCommand }),
+    ...(taskValidateCommand === undefined
+      ? {}
+      : { TASK_VALIDATE_COMMAND: taskValidateCommand }),
     ...(worktreeSetupCommand === undefined
       ? {}
       : { WORKTREE_SETUP_COMMAND: worktreeSetupCommand }),
@@ -332,6 +342,7 @@ export const projectMenuOptions = (language: Language) => [
 export type AdvancedSettingAction =
   | "baseBranch"
   | "validateCommand"
+  | "taskValidateCommand"
   | "worktreeSetupCommand"
   | "maxParallel"
   | "maxStages"
@@ -354,6 +365,15 @@ export const advancedSettingsOptions = (
       value: "validateCommand" as AdvancedSettingAction,
       label: localize(language, "Validation command", "Команда проверки"),
       hint: `[${config.VALIDATE_COMMAND || notSet}]`,
+    },
+    {
+      value: "taskValidateCommand" as AdvancedSettingAction,
+      label: localize(
+        language,
+        "Task validation command",
+        "Команда проверки задачи",
+      ),
+      hint: `[${config.TASK_VALIDATE_COMMAND || localize(language, "same as validation command", "как команда проверки")}]`,
     },
     {
       value: "worktreeSetupCommand" as AdvancedSettingAction,
@@ -497,8 +517,24 @@ export const runAdvancedSettingsMenu = async (
         config = { ...config, VALIDATE_COMMAND: next };
         await updateConfig(configPath, config, language);
       }
-    } else if (action === "worktreeSetupCommand") {
+    } else if (action === "taskValidateCommand") {
       cursor = 2;
+      const next = await promptField(
+        localize(
+          language,
+          "Task validation command",
+          "Команда проверки задачи",
+        ),
+        config.TASK_VALIDATE_COMMAND,
+        language,
+        io,
+      );
+      if (next !== undefined && next !== config.TASK_VALIDATE_COMMAND) {
+        config = { ...config, TASK_VALIDATE_COMMAND: next };
+        await updateConfig(configPath, config, language);
+      }
+    } else if (action === "worktreeSetupCommand") {
+      cursor = 3;
       const next = await promptField(
         localize(
           language,
@@ -514,7 +550,7 @@ export const runAdvancedSettingsMenu = async (
         await updateConfig(configPath, config, language);
       }
     } else if (action === "maxParallel") {
-      cursor = 3;
+      cursor = 4;
       const next = await promptNumberField(
         localize(language, "Parallel workers", "Параллельных задач"),
         config.MAX_PARALLEL,
@@ -526,7 +562,7 @@ export const runAdvancedSettingsMenu = async (
         await updateConfig(configPath, config, language);
       }
     } else if (action === "maxStages") {
-      cursor = 4;
+      cursor = 5;
       const next = await promptNumberField(
         localize(language, "Maximum stages", "Максимум этапов"),
         config.MAX_STAGES,
@@ -538,7 +574,7 @@ export const runAdvancedSettingsMenu = async (
         await updateConfig(configPath, config, language);
       }
     } else if (action === "idleTimeout") {
-      cursor = 5;
+      cursor = 6;
       const next = await promptNumberField(
         localize(
           language,
@@ -554,7 +590,7 @@ export const runAdvancedSettingsMenu = async (
         await updateConfig(configPath, config, language);
       }
     } else if (action === "isolationProvider") {
-      cursor = 6;
+      cursor = 7;
       const provider = await runArrowMenu<LfiConfig["ISOLATION_PROVIDER"] | "back">({
         title: localize(
           language,
@@ -646,6 +682,7 @@ const runProjectMenu = async (options: ProjectMenuOptions): Promise<void> => {
             deep: config.DEEP_MODEL,
             merger: config.MERGER_MODEL,
             reviewer: config.REVIEWER_MODEL,
+            verifier: config.VERIFIER_MODEL,
           },
           language,
           availability,
@@ -736,6 +773,7 @@ export const initializeProject = async (
               REASONING_EFFORT: options.reasoning,
               MERGER_REASONING_EFFORT: options.reasoning,
               REVIEWER_REASONING_EFFORT: options.reasoning,
+              VERIFIER_REASONING_EFFORT: options.reasoning,
             }),
         ...(options.retentionDays === undefined
           ? {}
@@ -805,6 +843,8 @@ export const initializeProject = async (
         options.reasoning ?? DEFAULT_CONFIG.MERGER_REASONING_EFFORT,
       REVIEWER_REASONING_EFFORT:
         options.reasoning ?? DEFAULT_CONFIG.REVIEWER_REASONING_EFFORT,
+      VERIFIER_REASONING_EFFORT:
+        options.reasoning ?? DEFAULT_CONFIG.VERIFIER_REASONING_EFFORT,
       LOG_RETENTION_DAYS: retentionDays,
       BASE_BRANCH: repo.defaultBranch,
       VALIDATE_COMMAND: commands.validate,

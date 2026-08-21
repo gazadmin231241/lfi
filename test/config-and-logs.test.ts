@@ -906,3 +906,37 @@ exit 1
   assert.equal(config.BASE_BRANCH, "local-main");
   await assert.rejects(stat(ghMarker));
 });
+
+test("doctor looks for skills under LFI_SKILL_ROOT when it is set", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-doctor-skill-root-"));
+  const tools = join(root, "bin");
+  const skills = join(root, "skills");
+  await mkdir(tools);
+  for (const command of ["git", "gh", "codex"]) {
+    const path = join(tools, command);
+    await writeFile(path, "#!/bin/sh\nexit 0\n");
+    await chmod(path, 0o755);
+  }
+  await mkdir(join(skills, "implement", "agents"), { recursive: true });
+  await writeFile(join(skills, "implement", "SKILL.md"), "---\nname: implement\n---\n");
+  await writeFile(join(skills, "implement", "agents", "openai.yaml"), "name: implement\n");
+  const original = process.env.LFI_SKILL_ROOT;
+  process.env.LFI_SKILL_ROOT = skills;
+  let checks;
+  try {
+    checks = await runDoctor(process.cwd(), "en", {
+      ...DEFAULT_CONFIG,
+      ISOLATION_PROVIDER: "none",
+    }, { ...process.env, PATH: tools });
+  } finally {
+    if (original === undefined) delete process.env.LFI_SKILL_ROOT;
+    else process.env.LFI_SKILL_ROOT = original;
+  }
+
+  // Only the skill installed under the override is found, and the check names
+  // that directory rather than the default ~/.agents/skills.
+  const implement = checks.find((check) => check.name === "$implement");
+  assert.equal(implement?.ok, true);
+  assert.equal(implement?.detail, join(skills, "implement"));
+  assert.equal(checks.find((check) => check.name === "$tdd")?.ok, false);
+});

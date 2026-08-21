@@ -11,6 +11,14 @@ import type { Language } from "./i18n.js";
 import type { IsolationProvider } from "./isolation-provider.js";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+
+/**
+ * How deep the review cycle goes for `light` tier tasks. `full` keeps the
+ * review, remediation, and verification cycle every tier gets; `advisory`
+ * reviews but never remediates, keeping blocking findings as advisory notes;
+ * `off` skips the review stage for those tasks altogether.
+ */
+export type LightTierReview = "full" | "advisory" | "off";
 export interface AgentModel {
   agent: AgentProvider;
   model: string;
@@ -27,8 +35,11 @@ export interface LfiConfig {
   MERGER_REASONING_EFFORT: ReasoningEffort;
   REVIEWER_MODEL: string;
   REVIEWER_REASONING_EFFORT: ReasoningEffort;
+  VERIFIER_MODEL: string;
+  VERIFIER_REASONING_EFFORT: ReasoningEffort;
   REVIEW_ENABLED: boolean;
   MAX_REMEDIATION_ROUNDS: number;
+  LIGHT_TIER_REVIEW: LightTierReview;
   VALIDATION_RETRY_COUNT: number;
   VALIDATION_REPAIR_ATTEMPTS: number;
   MAX_PARALLEL: number;
@@ -37,6 +48,7 @@ export interface LfiConfig {
   IDLE_TIMEOUT_MINUTES: number;
   BASE_BRANCH: string;
   VALIDATE_COMMAND: string;
+  TASK_VALIDATE_COMMAND: string;
   WORKTREE_SETUP_COMMAND: string;
   ISOLATION_PROVIDER: IsolationProvider;
   EXCLUDED_TOOLS: readonly string[];
@@ -52,8 +64,11 @@ export const DEFAULT_CONFIG: LfiConfig = {
   MERGER_REASONING_EFFORT: "medium",
   REVIEWER_MODEL: "",
   REVIEWER_REASONING_EFFORT: "medium",
+  VERIFIER_MODEL: "",
+  VERIFIER_REASONING_EFFORT: "medium",
   REVIEW_ENABLED: true,
   MAX_REMEDIATION_ROUNDS: 1,
+  LIGHT_TIER_REVIEW: "full",
   VALIDATION_RETRY_COUNT: 1,
   VALIDATION_REPAIR_ATTEMPTS: 2,
   MAX_PARALLEL: 3,
@@ -62,6 +77,7 @@ export const DEFAULT_CONFIG: LfiConfig = {
   IDLE_TIMEOUT_MINUTES: 15,
   BASE_BRANCH: "main",
   VALIDATE_COMMAND: "",
+  TASK_VALIDATE_COMMAND: "",
   WORKTREE_SETUP_COMMAND: "",
   ISOLATION_PROVIDER: "local",
   EXCLUDED_TOOLS: [],
@@ -82,15 +98,20 @@ const configComments = {
     descriptions: {
       BASE_BRANCH: "branch where results land",
       VALIDATE_COMMAND: "verifies code before merging",
+      TASK_VALIDATE_COMMAND:
+        "per-task gate; empty falls back to VALIDATE_COMMAND; {{BASE_REF}} and {{HEAD}} are substituted",
       WORKTREE_SETUP_COMMAND: "prepares each worktree",
       DEFAULT_MODEL: "model used when a tier is left empty",
       LIGHT_MODEL: "model for light work",
       STANDARD_MODEL: "model for standard work",
       DEEP_MODEL: "model for deep work",
       MERGER_MODEL: "model for integration and conflicts",
-      REVIEWER_MODEL: "model for review and verification",
+      REVIEWER_MODEL: "model for review, and for verification when VERIFIER_MODEL is empty",
+      VERIFIER_MODEL: "model for verification; empty inherits REVIEWER_MODEL",
       REVIEW_ENABLED: "runs review, remediation, and verification",
       MAX_REMEDIATION_ROUNDS: "maximum remediation rounds after blocking review findings",
+      LIGHT_TIER_REVIEW:
+        "review depth for Tier: light tasks; full keeps the whole cycle, advisory reviews without remediating, off skips review",
       VALIDATION_RETRY_COUNT: "retries after a failed validation command",
       VALIDATION_REPAIR_ATTEMPTS: "model repair attempts after validation retries fail",
       MAX_PARALLEL: "tasks that may run at once",
@@ -110,15 +131,20 @@ const configComments = {
     descriptions: {
       BASE_BRANCH: "ветка, в которую попадают результаты",
       VALIDATE_COMMAND: "проверяет код перед слиянием",
+      TASK_VALIDATE_COMMAND:
+        "проверка после задачи; пустое значение берёт VALIDATE_COMMAND; подставляются {{BASE_REF}} и {{HEAD}}",
       WORKTREE_SETUP_COMMAND: "подготавливает каждое рабочее дерево",
       DEFAULT_MODEL: "модель для уровней с пустым значением",
       LIGHT_MODEL: "модель для лёгкой работы",
       STANDARD_MODEL: "модель для стандартной работы",
       DEEP_MODEL: "модель для сложной работы",
       MERGER_MODEL: "модель для интеграции и конфликтов",
-      REVIEWER_MODEL: "модель для ревью и верификации",
+      REVIEWER_MODEL: "модель для ревью, а также для верификации при пустом VERIFIER_MODEL",
+      VERIFIER_MODEL: "модель для верификации; пустое значение наследует REVIEWER_MODEL",
       REVIEW_ENABLED: "запускает ревью, исправление и верификацию",
       MAX_REMEDIATION_ROUNDS: "максимум раундов исправления после блокирующих замечаний ревью",
+      LIGHT_TIER_REVIEW:
+        "глубина ревью для задач уровня light; full сохраняет весь цикл, advisory проводит ревью без исправления, off пропускает ревью",
       VALIDATION_RETRY_COUNT: "число повторов после ошибки команды проверки",
       VALIDATION_REPAIR_ATTEMPTS: "число модельных ремонтов после неудачных повторов проверки",
       MAX_PARALLEL: "число одновременно выполняемых задач",
@@ -156,6 +182,7 @@ export const serializeEnvConfig = (
     ...envLines(config, comments.descriptions, [
       "BASE_BRANCH",
       "VALIDATE_COMMAND",
+      "TASK_VALIDATE_COMMAND",
       "WORKTREE_SETUP_COMMAND",
     ]),
     "",
@@ -167,6 +194,7 @@ export const serializeEnvConfig = (
     `DEEP_MODEL=${formatAgentModel(config.DEEP_MODEL, config.REASONING_EFFORT)} # ${comments.descriptions.DEEP_MODEL}`,
     `MERGER_MODEL=${formatAgentModel(config.MERGER_MODEL, config.MERGER_REASONING_EFFORT)} # ${comments.descriptions.MERGER_MODEL}`,
     `REVIEWER_MODEL=${formatAgentModel(config.REVIEWER_MODEL, config.REVIEWER_REASONING_EFFORT)} # ${comments.descriptions.REVIEWER_MODEL}`,
+    `VERIFIER_MODEL=${formatAgentModel(config.VERIFIER_MODEL, config.VERIFIER_REASONING_EFFORT)} # ${comments.descriptions.VERIFIER_MODEL}`,
     "",
     `# ${comments.execution}`,
     ...envLines(config, comments.descriptions, [
@@ -174,6 +202,7 @@ export const serializeEnvConfig = (
       "MAX_STAGES",
       "REVIEW_ENABLED",
       "MAX_REMEDIATION_ROUNDS",
+      "LIGHT_TIER_REVIEW",
       "VALIDATION_RETRY_COUNT",
       "VALIDATION_REPAIR_ATTEMPTS",
       "LOG_RETENTION_DAYS",
@@ -194,6 +223,7 @@ export const parseEnvConfig = (source: string): LfiConfig => {
   let serializedWorkerReasoning: ReasoningEffort | undefined;
   let serializedMergerReasoning: ReasoningEffort | undefined;
   let serializedReviewerReasoning: ReasoningEffort | undefined;
+  let serializedVerifierReasoning: ReasoningEffort | undefined;
   for (const rawLine of source.split(/\r?\n/u)) {
     const trimmedLine = rawLine.trim();
     if (!trimmedLine || trimmedLine.startsWith("#")) continue;
@@ -207,7 +237,8 @@ export const parseEnvConfig = (source: string): LfiConfig => {
       case "STANDARD_MODEL":
       case "DEEP_MODEL":
       case "MERGER_MODEL":
-      case "REVIEWER_MODEL": {
+      case "REVIEWER_MODEL":
+      case "VERIFIER_MODEL": {
         const reasoningSeparator = value.lastIndexOf(":");
         const possibleReasoning = reasoningSeparator < 0
           ? ""
@@ -216,6 +247,7 @@ export const parseEnvConfig = (source: string): LfiConfig => {
           result[key] = value;
           if (key === "MERGER_MODEL") serializedMergerReasoning = possibleReasoning;
           else if (key === "REVIEWER_MODEL") serializedReviewerReasoning = possibleReasoning;
+          else if (key === "VERIFIER_MODEL") serializedVerifierReasoning = possibleReasoning;
           else serializedWorkerReasoning = possibleReasoning;
         } else result[key] = value;
         canonicalKeys.add(key);
@@ -223,6 +255,7 @@ export const parseEnvConfig = (source: string): LfiConfig => {
       }
       case "BASE_BRANCH":
       case "VALIDATE_COMMAND":
+      case "TASK_VALIDATE_COMMAND":
       case "WORKTREE_SETUP_COMMAND":
         result[key] = value;
         canonicalKeys.add(key);
@@ -243,10 +276,20 @@ export const parseEnvConfig = (source: string): LfiConfig => {
       case "REASONING_EFFORT":
       case "MERGER_REASONING_EFFORT":
       case "REVIEWER_REASONING_EFFORT":
+      case "VERIFIER_REASONING_EFFORT":
         if (isReasoningEffort(value)) result[key] = value;
         else {
           throw new Error(
             `${key} has an unsupported value / содержит неподдерживаемое значение: ${value}`,
+          );
+        }
+        canonicalKeys.add(key);
+        break;
+      case "LIGHT_TIER_REVIEW":
+        if (isLightTierReview(value)) result[key] = value;
+        else {
+          throw new Error(
+            `LIGHT_TIER_REVIEW must be full, advisory, or off / должен иметь значение full, advisory или off: ${value}`,
           );
         }
         canonicalKeys.add(key);
@@ -295,6 +338,9 @@ export const parseEnvConfig = (source: string): LfiConfig => {
   }
   if (!canonicalKeys.has("REVIEWER_REASONING_EFFORT") && serializedReviewerReasoning !== undefined) {
     result.REVIEWER_REASONING_EFFORT = serializedReviewerReasoning;
+  }
+  if (!canonicalKeys.has("VERIFIER_REASONING_EFFORT") && serializedVerifierReasoning !== undefined) {
+    result.VERIFIER_REASONING_EFFORT = serializedVerifierReasoning;
   }
   return validateConfig(result);
 };
@@ -347,6 +393,20 @@ export const parseAgentModel = (
 export const agentModelKey = ({ agent, model }: Pick<AgentModel, "agent" | "model">): string =>
   `${agent}\0${model}`;
 
+export const isLightTierReview = (
+  value: string,
+): value is LightTierReview =>
+  value === "full" || value === "advisory" || value === "off";
+
+/**
+ * The review depth one task gets. Only `light` tier work may be lightened, so
+ * every other tier keeps the full cycle whatever `LIGHT_TIER_REVIEW` says.
+ */
+export const reviewDepthForTier = (
+  config: LfiConfig,
+  tier: ExecutionTier,
+): LightTierReview => tier === "light" ? config.LIGHT_TIER_REVIEW : "full";
+
 export const isIsolationProvider = (
   value: string,
 ): value is IsolationProvider => value === "local" || value === "none";
@@ -382,6 +442,42 @@ export const resolveReviewerModel = (
   return resolveWorkerModel(config, fallbackTier);
 };
 
+/**
+ * The command that gates a single task. Projects whose full validation is
+ * expensive can point `TASK_VALIDATE_COMMAND` at a cheaper range-aware check;
+ * an empty value keeps the per-task gate on `VALIDATE_COMMAND`.
+ */
+export const taskValidateCommand = (config: LfiConfig): string =>
+  config.TASK_VALIDATE_COMMAND || config.VALIDATE_COMMAND;
+
+/**
+ * Expands the placeholders a project command may carry. `{{BASE_REF}}` is the
+ * ref the task branched from and `{{HEAD}}` the commit under validation, so a
+ * gate can restrict itself to the range the task actually changed. A command
+ * without placeholders is returned unchanged.
+ */
+export const renderCommandTemplate = (
+  command: string,
+  range: { baseRef: string; head: string },
+): string =>
+  command
+    .replaceAll("{{BASE_REF}}", range.baseRef)
+    .replaceAll("{{HEAD}}", range.head);
+
+/**
+ * Verification only asks whether each stated finding was resolved, so it can
+ * run on a cheaper model than review itself. Unset, it stays on the reviewer.
+ */
+export const resolveVerifierModel = (
+  config: LfiConfig,
+  fallbackTier: ExecutionTier = "standard",
+): AgentModel => {
+  if (config.VERIFIER_MODEL) {
+    return parseAgentModel(config.VERIFIER_MODEL, config.VERIFIER_REASONING_EFFORT);
+  }
+  return resolveReviewerModel(config, fallbackTier);
+};
+
 export const configuredAgents = (config: LfiConfig): ReadonlySet<AgentProvider> =>
   new Set([
     resolveWorkerModel(config, "light").agent,
@@ -389,6 +485,7 @@ export const configuredAgents = (config: LfiConfig): ReadonlySet<AgentProvider> 
     resolveWorkerModel(config, "deep").agent,
     resolveIntegrationModel(config).agent,
     resolveReviewerModel(config).agent,
+    resolveVerifierModel(config).agent,
   ]);
 
 export const validateConfig = (config: LfiConfig): LfiConfig => {
@@ -444,6 +541,7 @@ export const validateConfig = (config: LfiConfig): LfiConfig => {
     !reasoningEfforts.has(config.REASONING_EFFORT) ||
     !reasoningEfforts.has(config.MERGER_REASONING_EFFORT)
     || !reasoningEfforts.has(config.REVIEWER_REASONING_EFFORT)
+    || !reasoningEfforts.has(config.VERIFIER_REASONING_EFFORT)
   ) {
     throw new Error(
       "Reasoning effort must be low, medium, high, xhigh, max, or ultra / уровень рассуждений должен быть одним из перечисленных значений.",
@@ -467,6 +565,17 @@ export const validateConfig = (config: LfiConfig): LfiConfig => {
   if (!supportsReasoningEffort(reviewer.agent, reviewer.reasoning)) {
     throw new Error(
       `Agent ${reviewer.agent} cannot honour reasoning=${reviewer.reasoning} for reviewer / Агент ${reviewer.agent} не поддерживает reasoning=${reviewer.reasoning} для reviewer.`,
+    );
+  }
+  const verifier = resolveVerifierModel(config);
+  if (!supportsReasoningEffort(verifier.agent, verifier.reasoning)) {
+    throw new Error(
+      `Agent ${verifier.agent} cannot honour reasoning=${verifier.reasoning} for verifier / Агент ${verifier.agent} не поддерживает reasoning=${verifier.reasoning} для verifier.`,
+    );
+  }
+  if (!isLightTierReview(config.LIGHT_TIER_REVIEW)) {
+    throw new Error(
+      "LIGHT_TIER_REVIEW must be full, advisory, or off / должен иметь значение full, advisory или off.",
     );
   }
   if (!isIsolationProvider(config.ISOLATION_PROVIDER)) {

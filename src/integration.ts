@@ -1,10 +1,10 @@
 import { resolveIntegrationModel, type LfiConfig } from "./config.js";
-import { homedir } from "node:os";
 import {
   createIntegrationWorktree,
   git,
   gitResult,
   removeWorktreeAndBranch,
+  worktreeClean,
 } from "./git.js";
 import { withGithubRetry } from "./github-resilience.js";
 import type { Language } from "./i18n.js";
@@ -15,12 +15,15 @@ import {
 } from "./local-run-state.js";
 import type { RunLogContext } from "./logs.js";
 import type { PromptTemplates } from "./prompts.js";
+import { type RunMetrics } from "./run-metrics.js";
 import type { Attempt } from "./runner-types.js";
 import {
-  openIsolationSession,
-  resolveGitIdentity,
-  withIsolationSession,
-} from "./isolation-provider.js";
+  logRelocation,
+  relocateIntegration,
+  relocationNote,
+  withIntegrationSession,
+  type Relocation,
+} from "./integration-relocate.js";
 import {
   mergeWithAgent,
   validateIntegration,
@@ -114,6 +117,8 @@ export const integrateAttempts = async (options: {
   language: Language;
   promptTemplates?: PromptTemplates;
   onValidationStarted?: () => void;
+  /** Where the integration's agent invocations are booked. */
+  metrics?: RunMetrics;
   beforeDelivery: (cwd: string) => Promise<void>;
   beforeHostUpdate?: () => Promise<void>;
 }): Promise<{
@@ -124,6 +129,9 @@ export const integrateAttempts = async (options: {
   pushNote?: string;
 }> => {
   const integrationAgent = resolveIntegrationModel(options.config).agent;
+  // Combined validation belongs to no single task, so its repairs are booked
+  // against the integration itself rather than an arbitrary task of the batch.
+  const integrationTaskId = "integration";
   const integration = await createIntegrationWorktree({
     repoRoot: options.cwd,
     worktreesRoot: options.worktreesRoot,
@@ -147,6 +155,9 @@ export const integrateAttempts = async (options: {
           log: options.log,
           logName: "integration",
           language: options.language,
+          ...(options.metrics ? { metrics: options.metrics } : {}),
+          taskId: attempt.task.id,
+          stage: "integration",
           ...(options.promptTemplates
             ? { promptTemplate: options.promptTemplates.merge }
             : {}),
@@ -164,22 +175,14 @@ export const integrateAttempts = async (options: {
     ).stdout
       .split("\0")
       .filter(Boolean);
-    const identity =
-      options.config.ISOLATION_PROVIDER === "none"
-        ? {}
-        : await resolveGitIdentity(integration.path);
     let baselineDiagnostic: ValidationDiagnostic | undefined;
-    await withIsolationSession(
-      () =>
-        openIsolationSession({
-          provider: options.config.ISOLATION_PROVIDER,
-          agent: integrationAgent,
-          worktree: integration.path,
-          gitDirectory: options.gitDirectory,
-          homeDirectory: homedir(),
-          environment: process.env,
-          identity,
-        }),
+    await withIntegrationSession(
+      {
+        config: options.config,
+        agent: integrationAgent,
+        worktree: integration.path,
+        gitDirectory: options.gitDirectory,
+      },
       async (session) =>
         validateIntegration({
           cwd: integration.path,
@@ -197,22 +200,14 @@ export const integrateAttempts = async (options: {
               runId: `${options.runId}-${options.log.iteration}-baseline`,
             });
             try {
-              const baselineIdentity =
-                options.config.ISOLATION_PROVIDER === "none"
-                  ? {}
-                  : await resolveGitIdentity(baseline.path);
               try {
-                await withIsolationSession(
-                  () =>
-                    openIsolationSession({
-                      provider: options.config.ISOLATION_PROVIDER,
-                      agent: integrationAgent,
-                      worktree: baseline.path,
-                      gitDirectory: options.gitDirectory,
-                      homeDirectory: homedir(),
-                      environment: process.env,
-                      identity: baselineIdentity,
-                    }),
+                await withIntegrationSession(
+                  {
+                    config: options.config,
+                    agent: integrationAgent,
+                    worktree: baseline.path,
+                    gitDirectory: options.gitDirectory,
+                  },
                   async (baselineSession) =>
                     validateIntegration({
                       cwd: baseline.path,
@@ -255,6 +250,9 @@ export const integrateAttempts = async (options: {
               log: options.log,
               logName: `integration-validation-repair-${repairAttempt}`,
               language: options.language,
+              ...(options.metrics ? { metrics: options.metrics } : {}),
+              taskId: integrationTaskId,
+              stage: "validation-repair",
               ...(!wide ? { allowedPaths: integratedPaths } : {}),
               ...(options.promptTemplates
                 ? { promptTemplate: options.promptTemplates.merge }
@@ -270,19 +268,45 @@ export const integrateAttempts = async (options: {
       options.language,
     );
     await options.beforeHostUpdate?.();
-    const hostUpdate = await gitResult(options.cwd, [
-      "merge",
-      integration.branch,
-      "--ff-only",
-    ]);
+    const fastForward = () =>
+      gitResult(options.cwd, ["merge", integration.branch, "--ff-only"]);
+    let hostUpdate = await fastForward();
+    let relocation: Relocation = { outcome: "not-attempted" };
+    if (hostUpdate.exitCode !== 0) {
+      // The validated work must not be thrown away just because the base moved
+      // during the run: try once to replay it on the new base and re-check it.
+      relocation = await relocateIntegration({
+        cwd: options.cwd,
+        integration,
+        baseBranch: options.baseBranch,
+        config: options.config,
+        gitDirectory: options.gitDirectory,
+        log: options.log,
+        language: options.language,
+        agent: integrationAgent,
+        ...(options.promptTemplates
+          ? { promptTemplates: options.promptTemplates }
+          : {}),
+        ...(options.metrics ? { metrics: options.metrics } : {}),
+        taskId: integrationTaskId,
+      });
+      await logRelocation(options.log, relocation);
+      // Exactly one relocation per run: if the base moved again in the
+      // meantime, preserve the branch instead of looping against a moving base.
+      if (relocation.outcome === "relocated") hostUpdate = await fastForward();
+    }
     if (hostUpdate.exitCode !== 0) {
       preserveIntegration = true;
+      const note = relocationNote(relocation, options.language);
       throw new Error(
-        localize(
-          options.language,
-          `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Reconcile or relocate the divergent local commits, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
-          `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. Согласуйте или перенесите расходящиеся локальные коммиты, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
-        ),
+        [
+          localize(
+            options.language,
+            `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Reconcile or relocate the divergent local commits, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
+            `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. Согласуйте или перенесите расходящиеся локальные коммиты, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
+          ),
+          ...(note ? [note] : []),
+        ].join(" "),
       );
     }
     const sha = (await git(options.cwd, ["rev-parse", "HEAD"])).stdout.trim();

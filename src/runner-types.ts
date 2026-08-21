@@ -23,6 +23,10 @@ interface AttemptResult {
   unavailableModel?: AgentModel;
   /** That refusal was the tier's reasoning level, not the model itself. */
   unsupportedReasoning?: true;
+  /** The agent's provider reported its usage/session allowance is exhausted. */
+  providerLimitReached?: true;
+  /** The provider's own text for when the limit resets, verbatim and unparsed. */
+  providerLimitResetHint?: string;
 }
 
 /** A task attempt with mutually exclusive delivery and recovery outcomes. */

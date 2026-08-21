@@ -12,6 +12,25 @@ export const localize = (
   russian: string,
 ): string => (language === "ru" ? russian : english);
 
+/**
+ * Picks the Russian noun form matching `count`, per the standard one/few/many
+ * agreement rule (with the 11–14 exception): `one` for 1, 21, 101…; `few` for
+ * 2–4, 22–24, 102–104…; `many` for 0, 5–20, 25–30, 111–114…
+ */
+export const pluralizeRu = (
+  count: number,
+  one: string,
+  few: string,
+  many: string,
+): string => {
+  const tens = count % 100;
+  const units = count % 10;
+  if (tens >= 11 && tens <= 14) return many;
+  if (units === 1) return one;
+  if (units >= 2 && units <= 4) return few;
+  return many;
+};
+
 const globalConfigPath = join(
   process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
   "lfi",

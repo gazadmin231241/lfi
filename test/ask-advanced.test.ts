@@ -41,12 +41,12 @@ const run = async (answers: readonly string[], language: "en" | "ru" = "en") => 
 };
 
 test("an empty answer keeps the current value of that setting", async () => {
-  const config = await run(["", "", "", "", "", "", ""]);
+  const config = await run(["", "", "", "", "", "", "", ""]);
   assert.deepEqual(config, baseConfig);
 });
 
 test("answered fields are applied and skipped ones are untouched", async () => {
-  const config = await run(["develop", "", "", "5", "", "", ""]);
+  const config = await run(["develop", "", "", "", "5", "", "", ""]);
   assert.equal(config.BASE_BRANCH, "develop");
   assert.equal(config.MAX_PARALLEL, 5);
   assert.equal(config.VALIDATE_COMMAND, "pnpm check");
@@ -54,7 +54,7 @@ test("answered fields are applied and skipped ones are untouched", async () => {
 });
 
 test('"-" clears a value that an empty answer cannot clear', async () => {
-  const config = await run(["", "-", "", "", "", "", ""]);
+  const config = await run(["", "-", "", "", "", "", "", ""]);
   assert.equal(config.VALIDATE_COMMAND, "");
   assert.equal(config.BASE_BRANCH, "main");
 });
@@ -66,18 +66,18 @@ test('"q" stops the survey and keeps every remaining setting', async () => {
 });
 
 test("a non-numeric answer is re-asked instead of writing NaN", async () => {
-  const config = await run(["", "", "", "много", "-4", "4", "", "", ""]);
+  const config = await run(["", "", "", "", "много", "-4", "4", "", "", ""]);
   assert.equal(config.MAX_PARALLEL, 4);
   assert.equal(Number.isFinite(config.MAX_PARALLEL), true);
 });
 
 test("an invalid isolation provider is re-asked instead of throwing", async () => {
-  const config = await run(["", "", "", "", "", "", "docker", "none"]);
+  const config = await run(["", "", "", "", "", "", "", "docker", "none"]);
   assert.equal(config.ISOLATION_PROVIDER, "none");
 });
 
 test("stopping at the isolation question keeps the stored provider", async () => {
-  const config = await run(["", "", "", "", "", "", "q"], "ru");
+  const config = await run(["", "", "", "", "", "", "", "q"], "ru");
   assert.equal(config.ISOLATION_PROVIDER, "local");
 });
 

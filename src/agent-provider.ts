@@ -2,6 +2,9 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { compactCommandLine } from "./compact-command.js";
+
+export { compactCommandLine } from "./compact-command.js";
 import {
   completionBlockClose,
   completionBlockOpen,
@@ -9,6 +12,7 @@ import {
 } from "./completion-result.js";
 import type { ReasoningEffort } from "./config.js";
 import { localize, type Language } from "./i18n.js";
+import { jsonRecord, numberField, stringField } from "./json-fields.js";
 import {
   openIsolationSession,
   resolveGitIdentity,
@@ -20,6 +24,22 @@ import {
   redactSensitiveText,
   type RunLogContext,
 } from "./logs.js";
+import {
+  createUsageAccumulator,
+  formatUsageLine,
+  readEventUsage,
+  usageLabel,
+} from "./agent-usage.js";
+import { totalInputTokens, type TokenUsage } from "./run-metrics.js";
+import {
+  extractProviderLimitResetHint,
+  isProviderLimitError,
+} from "./provider-limit.js";
+
+export {
+  extractProviderLimitResetHint,
+  isProviderLimitError,
+} from "./provider-limit.js";
 
 export type AgentProvider = "codex" | "pi" | "claude" | "dsh";
 export const defaultAgentProvider: AgentProvider = "codex";
@@ -243,6 +263,20 @@ export interface AgentRunResult {
   summary: string;
   unavailableModel: boolean;
   unsupportedReasoning: boolean;
+  /** The provider ran out of session/usage allowance for this run. */
+  providerLimitReached: boolean;
+  /**
+   * The provider's own text for when its limit resets, verbatim (never
+   * parsed into a date; format and locale are the provider's choice).
+   * Present only when providerLimitReached is true and the message named one.
+   */
+  providerLimitResetHint: string | undefined;
+  /** What the invocation cost, as its provider reported it. */
+  usage: TokenUsage;
+  /** Every token the model read: fresh input plus cache reads and writes. */
+  totalInputTokens: number | undefined;
+  /** Wall-clock time the agent process was running. */
+  durationMs: number;
 }
 
 const unavailableModelErrorByAgent: Record<AgentProvider, RegExp> = {
@@ -394,26 +428,15 @@ export const buildAgentInvocation = (
   return { command: options.agent, args, input: options.prompt };
 };
 
-const jsonRecord = (value: unknown): Record<string, unknown> | undefined =>
-  typeof value === "object" && value !== null
-    ? value as Record<string, unknown>
-    : undefined;
-
-const stringField = (record: Record<string, unknown>, field: string): string | undefined => {
-  const value = record[field];
-  return typeof value === "string" ? value : undefined;
-};
-
-const numberField = (record: Record<string, unknown>, field: string): number | undefined => {
-  const value = record[field];
-  return typeof value === "number" ? value : undefined;
-};
-
 interface AgentEventSummary {
   text: string;
   showInTerminal: boolean;
   agentMessage: boolean;
   error: boolean;
+  // The invocation behind a `$ ` line. The terminal prints a compacted,
+  // localized form of it while the task log keeps `text` verbatim, so nothing
+  // is lost where there is room for it.
+  terminalCommand?: string;
 }
 
 const progressLine = (text: string, showInTerminal = true): AgentEventSummary => ({
@@ -422,6 +445,47 @@ const progressLine = (text: string, showInTerminal = true): AgentEventSummary =>
   agentMessage: false,
   error: false,
 });
+
+export const formatToolInvocation = (
+  toolName: string,
+  args?: Record<string, unknown>,
+): string => {
+  if (!args) return toolName;
+  const command = stringField(args, "command");
+  if (command) return command;
+
+  const path = stringField(args, "path") ?? stringField(args, "file_path");
+  if (path) {
+    if (Array.isArray(args.view_range) && args.view_range.length === 2) {
+      const [start, end] = args.view_range;
+      if (typeof start === "number" && typeof end === "number") {
+        return `${toolName} ${path}:${start}-${end}`;
+      }
+    }
+    const offset = numberField(args, "offset");
+    const limit = numberField(args, "limit");
+    if (offset !== undefined && limit !== undefined && limit > 0) {
+      return `${toolName} ${path}:${offset}-${offset + limit - 1}`;
+    }
+    if (offset !== undefined) {
+      return `${toolName} ${path}:${offset}`;
+    }
+    return `${toolName} ${path}`;
+  }
+
+  return toolName;
+};
+
+// Agents edit files by piping heredocs through the shell, so the raw invocation
+// can be a whole file body. The terminal gets the compacted form; the task log
+// keeps the command as it was issued.
+const toolInvocationLine = (
+  toolName: string,
+  args?: Record<string, unknown>,
+): AgentEventSummary => {
+  const invocation = formatToolInvocation(toolName, args);
+  return { ...progressLine(`$ ${invocation}`), terminalCommand: invocation };
+};
 
 // Reasoning arrives as free-form prose; the terminal only carries its headline
 // so a long chain of thought cannot bury the agent messages around it.
@@ -453,13 +517,8 @@ const piEventSummaries = (
 ): readonly AgentEventSummary[] => {
   if (type === "tool_execution_start") {
     const args = jsonRecord(event.args);
-    const command = args ? stringField(args, "command") : undefined;
-    // File tools fire dozens of times per step and say nothing a reader can
-    // act on, so only shell commands reach the terminal; the log keeps all.
-    return [progressLine(
-      `$ ${command ?? stringField(event, "toolName") ?? "tool"}`,
-      Boolean(command),
-    )];
+    const toolName = stringField(event, "toolName") ?? "tool";
+    return [toolInvocationLine(toolName, args)];
   }
   const message = jsonRecord(event.message);
   if (type !== "message_end" || !message) return [];
@@ -501,13 +560,8 @@ const claudeEventSummaries = (
       }
       if (record.type === "tool_use") {
         const input = jsonRecord(record.input);
-        const command = input ? stringField(input, "command") : undefined;
-        // File tools fire dozens of times per step and say nothing a reader can
-        // act on, so only shell commands reach the terminal; the log keeps all.
-        return [progressLine(
-          `$ ${command ?? stringField(record, "name") ?? "tool"}`,
-          Boolean(command),
-        )];
+        const name = stringField(record, "name") ?? "tool";
+        return [toolInvocationLine(name, input)];
       }
       if (record.type === "text") {
         const text = stringField(record, "text") ?? "";
@@ -519,11 +573,7 @@ const claudeEventSummaries = (
     });
   }
   if (type !== "result") return [];
-  const usage = jsonRecord(event.usage);
-  const summaries: AgentEventSummary[] = [progressLine(
-    `result input=${usage ? numberField(usage, "input_tokens") ?? "?" : "?"} output=${usage ? numberField(usage, "output_tokens") ?? "?" : "?"}`,
-    false,
-  )];
+  const summaries: AgentEventSummary[] = [];
   // A failed turn carries its reason here rather than in an assistant message,
   // so the summary would otherwise lose the only explanation of the failure.
   const failure = event.is_error === true ? stringField(event, "result") : undefined;
@@ -552,7 +602,6 @@ const dshEventSummaries = (
   if (!data) return [];
   if (type === "assistant/message") {
     const message = jsonRecord(data.message);
-    const usage = jsonRecord(data.usage);
     const summaries: AgentEventSummary[] = Array.isArray(message?.content)
       ? message.content.flatMap((part): readonly AgentEventSummary[] => {
           const record = jsonRecord(part);
@@ -570,12 +619,6 @@ const dshEventSummaries = (
           return [];
         })
       : [];
-    if (usage) {
-      summaries.push(progressLine(
-        `usage input=${numberField(usage, "inputTokens") ?? "?"} output=${numberField(usage, "outputTokens") ?? "?"}`,
-        false,
-      ));
-    }
     return summaries;
   }
   if (type === "tool/call") {
@@ -587,10 +630,7 @@ const dshEventSummaries = (
         return undefined;
       }
     })();
-    const command = parsed ? stringField(parsed, "command") : undefined;
-    // File tools fire dozens of times per step and say nothing a reader can
-    // act on, so only shell commands reach the terminal; the log keeps all.
-    return [progressLine(`$ ${command ?? name}`, Boolean(command))];
+    return [toolInvocationLine(name, parsed)];
   }
   if (type !== "turn/end") return [];
   const reason = jsonRecord(data.reason);
@@ -628,14 +668,9 @@ const codexEventSummaries = (
     return headline ? [progressLine(headline)] : [];
   }
   if (type === "item.started" && item && stringField(item, "type") === "command_execution") {
-    return [progressLine(`$ ${stringField(item, "command") ?? "command"}`)];
-  }
-  if (type === "turn.completed") {
-    const usage = jsonRecord(event.usage);
-    return [progressLine(
-      `turn.completed input=${usage ? numberField(usage, "input_tokens") ?? "?" : "?"} output=${usage ? numberField(usage, "output_tokens") ?? "?" : "?"}`,
-      false,
-    )];
+    return [toolInvocationLine("command", {
+      command: stringField(item, "command") ?? "command",
+    })];
   }
   return [];
 };
@@ -650,16 +685,26 @@ const eventSummariesByAgent: Record<
   dsh: dshEventSummaries,
 };
 
-const eventSummaries = (
+export interface AgentEventReading {
+  summaries: readonly AgentEventSummary[];
+  /** The usage this one event reported, if it reported any. */
+  usage: TokenUsage | undefined;
+}
+
+export const readAgentEvent = (
   agent: AgentProvider,
   line: string,
-): readonly AgentEventSummary[] => {
+): AgentEventReading => {
   try {
     const event = jsonRecord(JSON.parse(line));
-    if (!event) return [];
-    return eventSummariesByAgent[agent](event, stringField(event, "type"));
+    if (!event) return { summaries: [], usage: undefined };
+    const type = stringField(event, "type");
+    return {
+      summaries: eventSummariesByAgent[agent](event, type),
+      usage: readEventUsage(agent, event, type),
+    };
   } catch {
-    return [];
+    return { summaries: [], usage: undefined };
   }
 };
 
@@ -722,14 +767,32 @@ export const runAgent = async (options: {
     }, options.completionGraceMs ?? completionGraceMs);
     completionTimer.unref();
   };
+  const usage = createUsageAccumulator(options.agent);
   const recordEvent = (line: string): void => {
-    for (const summary of eventSummaries(options.agent, line)) {
+    const reading = readAgentEvent(options.agent, line);
+    if (reading.usage) {
+      usage.add(reading.usage);
+      appendDetail(`${formatUsageLine(usageLabel(options.agent), reading.usage)}\n`);
+    }
+    for (const summary of reading.summaries) {
       if (summary.agentMessage) agentMessages.push(summary.text);
       if (summary.error) agentErrors.push(summary.text);
       const text = redactSensitiveText(summary.text);
       if (summary.showInTerminal) {
         options.log.onAgentOutput?.();
-        const message = `[${options.prefix}] ${text}`;
+        // Redaction runs on the full text, before compaction: it matches whole
+        // secrets (a minimum token length, or an exact environment value), so a
+        // secret that compaction had already cut in half would slip past it and
+        // reach the terminal as a prefix.
+        const terminalText = summary.terminalCommand === undefined
+          ? text
+          : `$ ${
+            compactCommandLine(
+              redactSensitiveText(summary.terminalCommand),
+              options.language,
+            )
+          }`;
+        const message = `[${options.prefix}] ${terminalText}`;
         if (options.log.output) options.log.output.log(message);
         else console.log(message);
       }
@@ -758,6 +821,7 @@ export const runAgent = async (options: {
       identity,
     });
     if (!options.session) ownedSession = session;
+    const startedAt = Date.now();
     const result = await session.run({
         ...agentInvocation,
         ...(agentInvocation.environment
@@ -775,6 +839,7 @@ export const runAgent = async (options: {
         onStderrLine: (line) => appendDetail(`${line}\n`),
         environment: process.env,
       });
+    const durationMs = Date.now() - startedAt;
     const parsed = extractCompletionResult(agentMessages.join("\n"));
     const status = parsed.ok ? parsed.status : undefined;
     // Ending a lingering agent is a normal finish, not a failed run.
@@ -799,20 +864,29 @@ export const runAgent = async (options: {
         .join("\n");
     const summary = redactSensitiveText(detail);
     appendDetail(
-      `\nexit=${exitCode}${closedAfterCompletion ? " (closed after completion)" : ""}\nstatus=${status ?? "missing"}\n${summary}\n`,
+      `\n${formatUsageLine("usage_total", usage.total(), durationMs)}\nexit=${exitCode}${closedAfterCompletion ? " (closed after completion)" : ""}\nstatus=${status ?? "missing"}\n${summary}\n`,
+    );
+    const combinedOutput = `${agentMessages.join("\n")}\n${result.stderr}`;
+    const providerLimitReached = isProviderLimitError(
+      options.agent,
+      combinedOutput,
     );
     return {
       exitCode,
       status,
       summary,
-      unavailableModel: isUnavailableModelError(
-        options.agent,
-        `${agentMessages.join("\n")}\n${result.stderr}`,
-      ),
+      unavailableModel: isUnavailableModelError(options.agent, combinedOutput),
       unsupportedReasoning: isUnsupportedReasoningError(
         options.agent,
-        `${agentMessages.join("\n")}\n${result.stderr}`,
+        combinedOutput,
       ),
+      providerLimitReached,
+      providerLimitResetHint: providerLimitReached
+        ? extractProviderLimitResetHint(combinedOutput)
+        : undefined,
+      usage: usage.total(),
+      totalInputTokens: totalInputTokens(usage.total()),
+      durationMs,
     };
   } finally {
     if (completionTimer) clearTimeout(completionTimer);

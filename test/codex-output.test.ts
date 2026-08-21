@@ -18,6 +18,7 @@ import {
   dshProfileName,
   dshReasoningEffort,
   expandSkillPlaceholders,
+  formatToolInvocation,
   isUnavailableModelError,
   isUnsupportedReasoningError,
   resolveAgentProfile,
@@ -254,6 +255,17 @@ test("Pi provider expands skill placeholders and recognises unavailable models",
   );
 });
 
+test("formatToolInvocation formats tool names, commands, paths, and line ranges", () => {
+  assert.equal(formatToolInvocation("read", { path: "src/model-binding-picker.ts", offset: 380, limit: 30 }), "read src/model-binding-picker.ts:380-409");
+  assert.equal(formatToolInvocation("read", { path: "src/model-binding-picker.ts", offset: 380 }), "read src/model-binding-picker.ts:380");
+  assert.equal(formatToolInvocation("read", { path: "src/model-binding-picker.ts" }), "read src/model-binding-picker.ts");
+  assert.equal(formatToolInvocation("edit", { path: "src/model-binding-picker.ts" }), "edit src/model-binding-picker.ts");
+  assert.equal(formatToolInvocation("write", { path: "src/model-binding-picker.ts" }), "write src/model-binding-picker.ts");
+  assert.equal(formatToolInvocation("bash", { command: "pnpm test" }), "pnpm test");
+  assert.equal(formatToolInvocation("View", { file_path: "src/app.ts", view_range: [10, 50] }), "View src/app.ts:10-50");
+  assert.equal(formatToolInvocation("custom_tool"), "custom_tool");
+});
+
 test("Pi provider streams event details and reports stdout API errors in its summary", async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-pi-output-"));
   const bin = join(root, "bin");
@@ -264,7 +276,7 @@ test("Pi provider streams event details and reports stdout API errors in its sum
     pi,
     `#!/bin/sh
 cat >/dev/null
-printf '%s\\n' '{"type":"tool_execution_start","toolName":"read","args":{"path":"src/pi.ts"}}'
+printf '%s\\n' '{"type":"tool_execution_start","toolName":"read","args":{"path":"src/pi.ts","offset":380,"limit":30}}'
 printf '%s\\n' '{"type":"tool_execution_start","toolName":"bash","args":{"command":"pnpm test"}}'
 printf '%s\\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"**Планирую запуск тестов**\\n\\nДетали рассуждения."},{"type":"toolCall","name":"bash"}]}}'
 printf '%s\\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Проверяю Pi."}]}}'
@@ -304,13 +316,14 @@ exit 1
   }
 
   assert.deepEqual(terminal, [
+    "[lfi-2] $ read src/pi.ts:380-409",
     "[lfi-2] $ pnpm test",
     "[lfi-2] Планирую запуск тестов",
     "[lfi-2] Проверяю Pi.",
   ]);
   const taskLog = await readFile(join(logs, "LFI-2.log"), "utf8");
   assert.match(taskLog, /\$ pnpm test/u);
-  assert.match(taskLog, /\$ read/u);
+  assert.match(taskLog, /\$ read src\/pi\.ts:380-409/u);
   assert.match(taskLog, /Проверяю Pi\./u);
   assert.match(taskLog, /Authentication failed: invalid API key/u);
 });
@@ -462,6 +475,7 @@ exit 1
 
   assert.deepEqual(terminal, [
     "[lfi-5] Планирую запуск тестов",
+    "[lfi-5] $ Read src/claude.ts",
     "[lfi-5] $ pnpm test",
     "[lfi-5] Проверяю Claude.",
   ]);
@@ -673,6 +687,7 @@ exit 1
 
   assert.deepEqual(terminal, [
     "[lfi-7] Планирую запуск тестов",
+    "[lfi-7] $ str_replace_editor src/dsh.ts",
     "[lfi-7] $ pnpm test --effort high",
     "[lfi-7] Проверяю dsh.",
   ]);

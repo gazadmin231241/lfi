@@ -326,7 +326,8 @@ export type BindingKey =
   | "standard"
   | "deep"
   | "merger"
-  | "reviewer";
+  | "reviewer"
+  | "verifier";
 
 export const BINDING_KEYS: readonly BindingKey[] = [
   "DEFAULT",
@@ -335,6 +336,7 @@ export const BINDING_KEYS: readonly BindingKey[] = [
   "deep",
   "merger",
   "reviewer",
+  "verifier",
 ] as const;
 
 export type ModelBindings = Record<BindingKey, string>;
@@ -366,6 +368,19 @@ export const resolveBindingInheritance = (
     };
   }
 
+  // Verification only re-checks findings review already stated, so it follows
+  // the reviewer unless a project points it at a cheaper model of its own.
+  if (key === "verifier") {
+    const reviewerExplicit = bindings.reviewer;
+    if (reviewerExplicit) {
+      return { inheritedFrom: "reviewer", resolved: reviewerExplicit };
+    }
+    return {
+      inheritedFrom: "reviewer",
+      resolved: localize(language, "same as task worker", "та же, что у задачи"),
+    };
+  }
+
   if (key === "merger") {
     const standardExplicit = bindings.standard;
     if (standardExplicit) {
@@ -388,8 +403,20 @@ export const getInheritOptionLabel = (
   if (key === "reviewer") {
     return localize(
       language,
-      "— Same model as task (review runs on the task's model) —",
-      "— Та же модель, что у задачи (ревью на модели задачи) —",
+      "— Same model that worked on the task —",
+      "— Та же модель, что выполняла задачу —",
+    );
+  }
+  if (key === "verifier") {
+    const reviewerModel = resolveBindingInheritance(
+      bindings,
+      "reviewer",
+      language,
+    ).resolved;
+    return localize(
+      language,
+      `— Same as reviewer (${reviewerModel}) —`,
+      `— Как у ревьюера (${reviewerModel}) —`,
     );
   }
   if (key === "merger") {
@@ -651,6 +678,8 @@ export const applyBindingsToConfig = (
     parseReasoning(bindings.merger) ?? standardReasoning;
   const reviewerReasoning =
     parseReasoning(bindings.reviewer) ?? standardReasoning;
+  const verifierReasoning =
+    parseReasoning(bindings.verifier) ?? reviewerReasoning;
 
   return {
     ...config,
@@ -660,9 +689,11 @@ export const applyBindingsToConfig = (
     DEEP_MODEL: bindings.deep,
     MERGER_MODEL: bindings.merger,
     REVIEWER_MODEL: bindings.reviewer,
+    VERIFIER_MODEL: bindings.verifier,
     REASONING_EFFORT: standardReasoning,
     MERGER_REASONING_EFFORT: mergerReasoning,
     REVIEWER_REASONING_EFFORT: reviewerReasoning,
+    VERIFIER_REASONING_EFFORT: verifierReasoning,
   };
 };
 
@@ -680,6 +711,7 @@ export const createInitialPickerState = (
     deep: initialBindings.deep ?? "",
     merger: initialBindings.merger ?? "",
     reviewer: initialBindings.reviewer ?? "",
+    verifier: initialBindings.verifier ?? "",
   },
   availability,
   language,
@@ -695,7 +727,8 @@ export const handlePickerKey = (
 
   switch (state.view) {
     case "main": {
-      const maxIndex = 6; // 0..5 bindings, 6 is Done
+      // One row per binding, plus a trailing "done" row.
+      const maxIndex = BINDING_KEYS.length;
       if (key.name === "up") {
         return {
           type: "continue",
@@ -715,7 +748,7 @@ export const handlePickerKey = (
         };
       }
       if (key.name === "return" || key.name === "enter") {
-        if (state.cursor === 6) {
+        if (state.cursor === BINDING_KEYS.length) {
           return { type: "done", bindings: { ...state.bindings } };
         }
         const editingBinding = BINDING_KEYS[state.cursor];
@@ -1504,7 +1537,7 @@ export const renderPickerView = (state: PickerState): string => {
         );
       });
       lines.push(
-        state.cursor === 6
+        state.cursor === BINDING_KEYS.length
           ? `> ${localize(lang, "— done —", "— готово —")}`
           : `  ${localize(lang, "— done —", "— готово —")}`,
       );

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   access,
   cp,
@@ -31,7 +32,18 @@ export const SKILL_PATHS = [
   "skills/engineering/resolving-merge-conflicts",
 ] as const;
 
-const defaultSkillRoot = join(homedir(), ".agents", "skills");
+/**
+ * Where installed skills live. `LFI_SKILL_ROOT` overrides the shared
+ * `~/.agents/skills` tree, which lets a machine keep its skills elsewhere. It
+ * is an environment variable rather than a `.lfi/config.env` key because the
+ * location is a property of the machine, not of a project, and prompt
+ * rendering reaches for it far below any point a run config is threaded to.
+ * Resolved per call, never cached, so an override set after import still takes
+ * effect. Documented in both READMEs; every skill lookup goes through here so
+ * the override holds everywhere, `lfi doctor` included.
+ */
+export const skillRootPath = (): string =>
+  process.env.LFI_SKILL_ROOT ?? join(homedir(), ".agents", "skills");
 const exists = async (path: string) =>
   access(path).then(
     () => true,
@@ -89,16 +101,16 @@ export const listSkillStatus = async (): Promise<
       const name = basename(path);
       return {
         name,
-        installed: await exists(join(defaultSkillRoot, name, "SKILL.md")),
+        installed: await exists(join(skillRootPath(), name, "SKILL.md")),
         hasOpenAiMetadata: await exists(
-          join(defaultSkillRoot, name, "agents", "openai.yaml"),
+          join(skillRootPath(), name, "agents", "openai.yaml"),
         ),
       };
     }),
   );
 
 export const installedSkillNames = async (
-  skillRoot = defaultSkillRoot,
+  skillRoot = skillRootPath(),
 ): Promise<Set<string>> => {
   const entries = await readdir(skillRoot, { withFileTypes: true }).catch(() => []);
   const installed = await Promise.all(
@@ -163,7 +175,7 @@ export const installSkills = async (
   const language = options.language ?? "en";
   const ownsBundle = options.sourceRoot === undefined;
   const bundle = options.sourceRoot ?? (await fetchBundle());
-  const destinationRoot = options.destinationRoot ?? defaultSkillRoot;
+  const destinationRoot = options.destinationRoot ?? skillRootPath();
   const changed: string[] = [];
   try {
     await mkdir(destinationRoot, { recursive: true });
@@ -243,4 +255,53 @@ export const installSkills = async (
 };
 
 export const readInstalledSkill = async (name: string): Promise<string> =>
-  readFile(join(defaultSkillRoot, name, "SKILL.md"), "utf8");
+  readFile(join(skillRootPath(), name, "SKILL.md"), "utf8");
+
+const skillPlaceholderPattern = /\{\{SKILL:([A-Za-z0-9][A-Za-z0-9-]*)\}\}/gu;
+
+const frontmatter = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/u;
+
+/**
+ * The prompt text for one skill, in the block shape the skill ecosystem has
+ * settled on (see agentskills.io/integrate-skills). LFI inlines the body itself
+ * instead of emitting an agent-specific slash command, because every CLI
+ * expands those under its own rules — pi only at the very start of a prompt,
+ * Claude Code invisibly inside the CLI — so a placeholder anywhere else was
+ * silently dropped and the skill never reached the model.
+ *
+ * Reading is synchronous on purpose: prompt rendering is synchronous all the
+ * way down, and a skill body is a small local file.
+ */
+export const renderSkillBlock = (
+  name: string,
+  skillRoot = skillRootPath(),
+  language: Language = "en",
+): string => {
+  const directory = join(skillRoot, name);
+  const path = join(directory, "SKILL.md");
+  let content: string;
+  try {
+    content = readFileSync(path, "utf8");
+  } catch {
+    throw new Error(
+      localize(
+        language,
+        `Prompt template references unknown skill {{SKILL:${name}}}: ${path} is missing. Install the skills with \`lfi init\`.`,
+        `Шаблон prompt ссылается на неизвестный skill {{SKILL:${name}}}: файл ${path} отсутствует. Установите навыки командой \`lfi init\`.`,
+      ),
+    );
+  }
+  return `<skill name="${name}" location="${path}">
+References are relative to ${directory}.
+
+${content.replace(frontmatter, "").trim()}
+</skill>`;
+};
+
+export const inlineSkillPlaceholders = (
+  template: string,
+  language: Language = "en",
+  skillRoot = skillRootPath(),
+): string =>
+  template.replaceAll(skillPlaceholderPattern, (_match, name: string) =>
+    renderSkillBlock(name, skillRoot, language));

@@ -1,20 +1,24 @@
-import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join } from "node:path";
 
 import {
   forgetAttemptCheckpoint,
   readAttemptCheckpoint,
   recordAttemptCheckpoint,
 } from "./accepted-attempts.js";
+import { runAgent } from "./agent-provider.js";
 import {
-  runAgent,
-  type AgentRunResult,
-} from "./agent-provider.js";
+  createProviderLimitTracker,
+  unusableSelection,
+  type ProviderLimitTracker,
+} from "./attempt-flags.js";
 import {
+  renderCommandTemplate,
   resolveReviewerModel,
+  resolveVerifierModel,
   resolveWorkerModel,
-  type AgentModel,
+  reviewDepthForTier,
+  taskValidateCommand,
   type LfiConfig,
 } from "./config.js";
 import {
@@ -24,19 +28,21 @@ import {
   fastForwardFromOrigin,
   git,
   gitResult,
+  markWorktreeSetupComplete,
   worktreeClean,
+  worktreeSetupComplete,
 } from "./git.js";
 import { localize, type Language } from "./i18n.js";
 import type { RunLogContext } from "./logs.js";
 import { appendRunLog, redactSensitiveText } from "./logs.js";
-import {
-  reReviewPrompt,
-  remediationPrompt,
-  renderWorkerPrompt,
-  reviewPrompt,
-  type PromptTemplates,
-} from "./prompts.js";
+import { renderWorkerPrompt, type PromptTemplates } from "./prompts.js";
 import { printOriginRefresh } from "./run-display.js";
+import {
+  reportLightTierReview,
+  withLightTierNote,
+} from "./review-notes.js";
+import { runReviewStage } from "./review-stage.js";
+import { recordAgentRun, type RunMetrics } from "./run-metrics.js";
 import type { Attempt, WorkItem } from "./runner-types.js";
 import { mergeWithAgent } from "./runner-support.js";
 import {
@@ -51,43 +57,10 @@ import {
   withIsolationSession,
 } from "./isolation-provider.js";
 import { runProjectCommand } from "./project-command.js";
-import {
-  parseReviewFindings,
-  parseVerificationVerdicts,
-  type ReviewFinding,
-  type VerificationVerdict,
-} from "./review-findings.js";
-
-/**
- * The part of an attempt result that records a selection this run cannot use.
- * A non-zero exit whose output names the model or the reasoning level as the
- * reason is a configuration error, so LFI reports it and stops using the pair
- * rather than retrying it or quietly asking for an adjacent level instead.
- */
-const unusableSelection = (
-  result: AgentRunResult,
-  target: AgentModel,
-): { unavailableModel?: AgentModel; unsupportedReasoning?: true } =>
-  result.exitCode !== 0 &&
-  target.model &&
-  (result.unavailableModel || result.unsupportedReasoning)
-    ? {
-        unavailableModel: target,
-        ...(result.unsupportedReasoning ? { unsupportedReasoning: true as const } : {}),
-      }
-    : {};
-
-const pathIsInside = (parent: string, candidate: string): boolean => {
-  const path = relative(resolve(parent), resolve(candidate));
-  return path === "" || (
-    path !== ".." &&
-    !path.startsWith(`..${sep}`) &&
-    !isAbsolute(path)
-  );
-};
 
 const validateAttempt = async (options: {
   cwd: string;
+  baseRef: string;
   config: LfiConfig;
   gitDirectory: string;
   language: Language;
@@ -99,12 +72,22 @@ const validateAttempt = async (options: {
     repairAttempt: number,
   ) => Promise<void>;
 }): Promise<string | undefined> => {
-  if (!options.config.VALIDATE_COMMAND) return undefined;
+  const configuredCommand = taskValidateCommand(options.config);
+  if (!configuredCommand) return undefined;
   let validationRun = 0;
   const runValidation = async (context: ValidationRunContext) => {
     validationRun += 1;
+    // A per-task gate may be scoped to what the task changed, so it is told the
+    // range: the ref the task branched from and the commit being validated.
+    // Resolved per run, not once: a repair commits, so every run after one
+    // judges a different commit and must be told which.
+    const head = await gitResult(options.cwd, ["rev-parse", "HEAD"]);
+    const command = renderCommandTemplate(configuredCommand, {
+      baseRef: options.baseRef,
+      head: head.exitCode === 0 ? head.stdout.trim() : "HEAD",
+    });
     const validation = await runProjectCommand({
-      command: options.config.VALIDATE_COMMAND,
+      command,
       cwd: options.cwd,
       gitDirectory: options.gitDirectory,
       isolationProvider: options.config.ISOLATION_PROVIDER,
@@ -122,16 +105,17 @@ const validateAttempt = async (options: {
             ? [`repair-attempt=${context.repairAttempt}`]
             : []),
         ].join("; "),
-        "$ " + options.config.VALIDATE_COMMAND,
+        "$ " + command,
         validation.stdout,
         validation.stderr,
         "exit=" + validation.exitCode,
       ].filter(Boolean),
     );
-    return validation;
+    return { ...validation, command };
   };
   const diagnostic = await recoverValidation({
-    command: options.config.VALIDATE_COMMAND,
+    command: configuredCommand,
+    language: options.language,
     retryCount: options.config.VALIDATION_RETRY_COUNT,
     repairAttempts: options.config.VALIDATION_REPAIR_ATTEMPTS,
     run: runValidation,
@@ -258,6 +242,9 @@ const finishAcceptedAttempt = async (options: {
   stateRoot?: string;
   promptTemplates?: PromptTemplates;
   session: Awaited<ReturnType<typeof openIsolationSession>>;
+  metrics?: RunMetrics;
+  /** Limits any phase of this attempt hit, carried into the result. */
+  providerLimit?: ProviderLimitTracker;
 }): Promise<Attempt> => {
   let dirtyWorktree = !(await worktreeClean(options.worktreePath));
   await rememberAttemptCheckpoint({
@@ -310,6 +297,9 @@ const finishAcceptedAttempt = async (options: {
         logName: `${options.logName}-validation-repair-${repairAttempt}`,
         language: options.language,
         commitMessage: `fix(lfi): repair ${options.task.id} validation`,
+        ...(options.metrics ? { metrics: options.metrics } : {}),
+        taskId: options.task.id,
+        stage: "validation-repair",
         ...(options.promptTemplates
           ? { promptTemplate: options.promptTemplates.merge }
           : {}),
@@ -339,364 +329,12 @@ const finishAcceptedAttempt = async (options: {
     branch: options.branch,
     logName: options.logName,
     ...(dirtyWorktree ? { dirtyWorktree: true as const } : {}),
+    ...(options.providerLimit?.outcome ?? {}),
   };
   return validationFailure
     ? { ...result, accepted: false, validationPending: true }
     : { ...result, accepted: true };
 };
-
-const logDowngradedBlockingFindings = async (options: {
-  findings: readonly ReviewFinding[];
-  language: Language;
-  log: RunLogContext;
-  logName: string;
-}): Promise<void> => {
-  const count = options.findings.filter(
-    (finding) => finding.degradedFromBlocking,
-  ).length;
-  if (count === 0) return;
-  const finding = count === 1 ? "finding" : "findings";
-  const message = localize(
-    options.language,
-    `Review phase downgraded ${count} blocking ${finding} to advisory because ${count === 1 ? "it lacks" : "they lack"} a non-empty failure scenario.`,
-    `Этап ревью понизил ${count} блокирующих замечаний до совещательных, потому что в них не указан непустой сценарий отказа.`,
-  );
-  await appendRunLog(options.log, options.logName, [message]);
-  options.log.output?.log(message);
-};
-
-const unresolvedVerificationSummary = (options: {
-  findings: readonly ReviewFinding[];
-  verdicts: readonly VerificationVerdict[];
-  rounds: number;
-  language: Language;
-}): string => {
-  const unresolved = options.verdicts.flatMap((verdict, index) =>
-    verdict.verdict === "unresolved"
-      ? [{ finding: options.findings[index], rationale: verdict.rationale }]
-      : [],
-  );
-  const header = localize(
-    options.language,
-    `Verification phase exhausted ${options.rounds} remediation ${options.rounds === 1 ? "round" : "rounds"} with unresolved findings:`,
-    `Этап верификации исчерпал ${options.rounds} ${options.rounds === 1 ? "раунд" : "раундов"} исправления с неустранёнными замечаниями:`,
-  );
-  const rationale = localize(options.language, "Rationale", "Обоснование");
-  return [
-    header,
-    ...unresolved.flatMap(({ finding, rationale: verdictRationale }) => [
-      `- ${finding?.description ?? ""}`,
-      `  ${rationale}: ${verdictRationale}`,
-    ]),
-  ].join("\n");
-};
-
-type ReviewStageResult =
-  | { passed: true }
-  | { passed: false; attempt: Attempt };
-
-/**
- * Runs the review stage: initial review, remediation loop, and verification.
- * Returns `{ passed: true }` when the implementation passes review, or
- * `{ passed: false, attempt }` when the review rejects the work.
- */
-const runReviewStage = async (options: {
-  task: WorkItem;
-  worktreePath: string;
-  branch: string;
-  baseRef: string;
-  key: string;
-  logName: string;
-  config: LfiConfig;
-  gitDirectory: string;
-  language: Language;
-  log: RunLogContext;
-  worker: AgentModel;
-  reviewer: AgentModel;
-  promptTemplates?: PromptTemplates;
-  session: Awaited<ReturnType<typeof openIsolationSession>>;
-}): Promise<ReviewStageResult> => {
-  const { key, logName } = options;
-  const reviewLogName = `${logName}-review`;
-  const findingsPath = resolve(
-    options.log.directory,
-    `${key}-review-findings.json`,
-  );
-  if (pathIsInside(options.worktreePath, findingsPath)) {
-    throw new Error(localize(
-      options.language,
-      "The review findings file must be outside the worktree.",
-      "Файл замечаний ревью должен находиться вне worktree.",
-    ));
-  }
-  await rm(findingsPath, { force: true });
-  const review = await runAgent({
-    agent: options.reviewer.agent,
-    cwd: options.worktreePath,
-    prompt: reviewPrompt(
-      options.baseRef,
-      findingsPath,
-      options.reviewer.agent,
-      options.language,
-      options.promptTemplates?.review.content,
-    ),
-    model: options.reviewer.model,
-    reasoning: options.reviewer.reasoning,
-    gitDirectory: options.gitDirectory,
-    log: options.log,
-    logName: reviewLogName,
-    idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
-    isolationProvider: options.config.ISOLATION_PROVIDER,
-    excludedTools: options.config.EXCLUDED_TOOLS,
-    prefix: `${key}:review`,
-    language: options.language,
-    session: options.session,
-    writableDirectories: [options.log.directory],
-  });
-  if (review.exitCode !== 0 || review.status !== "completed") {
-    return {
-      passed: false,
-      attempt: {
-        task: options.task,
-        accepted: false,
-        summary: localize(
-          options.language,
-          `Review phase failed: ${review.summary}`,
-          `Этап ревью завершился ошибкой: ${review.summary}`,
-        ),
-        worktreePath: options.worktreePath,
-        branch: options.branch,
-        logName: reviewLogName,
-        ...unusableSelection(review, options.reviewer),
-      },
-    };
-  }
-  let findings: ReviewFinding[];
-  try {
-    const findingsText = await readFile(findingsPath, "utf8");
-    findings = parseReviewFindings(findingsText);
-  } catch {
-    return {
-      passed: false,
-      attempt: {
-        task: options.task,
-        accepted: false,
-        summary: localize(
-          options.language,
-          "Review phase failed: the findings file is missing or invalid.",
-          "Этап ревью завершился ошибкой: файл замечаний отсутствует или некорректен.",
-        ),
-        worktreePath: options.worktreePath,
-        branch: options.branch,
-        logName: reviewLogName,
-      },
-    };
-  }
-  await logDowngradedBlockingFindings({
-    findings,
-    language: options.language,
-    log: options.log,
-    logName: reviewLogName,
-  });
-  const blockingFindings = findings.filter(
-    (finding) => finding.severity === "blocking",
-  );
-  if (blockingFindings.length > 0) {
-    let activeBlockingFindings = blockingFindings;
-    if (options.config.MAX_REMEDIATION_ROUNDS === 0) {
-      return {
-        passed: false,
-        attempt: {
-          task: options.task,
-          accepted: false,
-          summary: localize(
-            options.language,
-            `Review phase found blocking findings: ${blockingFindings.length}.`,
-            `Этап ревью выявил блокирующие замечания: ${blockingFindings.length}.`,
-          ),
-          worktreePath: options.worktreePath,
-          branch: options.branch,
-          logName: reviewLogName,
-        },
-      };
-    }
-    for (
-      let round = 1;
-      round <= options.config.MAX_REMEDIATION_ROUNDS;
-      round += 1
-    ) {
-      const targetedFindingsText = JSON.stringify(activeBlockingFindings);
-      const remediationLogName = `${logName}-remediation`;
-      const remediationStart = (await git(
-        options.worktreePath,
-        ["rev-parse", "HEAD"],
-      )).stdout.trim();
-      const remediation = await runAgent({
-        agent: options.worker.agent,
-        cwd: options.worktreePath,
-        prompt: remediationPrompt(
-          targetedFindingsText,
-          options.language,
-          options.worker.agent,
-          options.promptTemplates?.remediation.content,
-        ),
-        model: options.worker.model,
-        reasoning: options.worker.reasoning,
-        gitDirectory: options.gitDirectory,
-        log: options.log,
-        logName: remediationLogName,
-        idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
-        isolationProvider: options.config.ISOLATION_PROVIDER,
-        excludedTools: options.config.EXCLUDED_TOOLS,
-        prefix: `${key}:remediation`,
-        language: options.language,
-        session: options.session,
-      });
-      if (remediation.exitCode !== 0 || remediation.status !== "completed") {
-        return {
-          passed: false,
-          attempt: {
-            task: options.task,
-            accepted: false,
-            summary: localize(
-              options.language,
-              `Remediation phase failed: ${remediation.summary}`,
-              `Этап исправления завершился ошибкой: ${remediation.summary}`,
-            ),
-            worktreePath: options.worktreePath,
-            branch: options.branch,
-            logName: remediationLogName,
-            ...unusableSelection(remediation, options.worker),
-          },
-        };
-      }
-      const remediationEnd = (await git(
-        options.worktreePath,
-        ["rev-parse", "HEAD"],
-      )).stdout.trim();
-      if (remediationEnd !== remediationStart) {
-        return {
-          passed: false,
-          attempt: {
-            task: options.task,
-            accepted: false,
-            summary: localize(
-              options.language,
-              "Remediation phase failed: the remediation session created a commit.",
-              "Этап исправления завершился ошибкой: сессия исправления создала commit.",
-            ),
-            worktreePath: options.worktreePath,
-            branch: options.branch,
-            logName: remediationLogName,
-          },
-        };
-      }
-      await commitWorktreeChanges(
-        options.worktreePath,
-        `fix(lfi): remediate ${options.task.id}`,
-      );
-      const verificationLogName = `${logName}-verification`;
-      const verificationVerdictsPath = resolve(
-        options.log.directory,
-        `${key}-verification-verdicts.json`,
-      );
-      await rm(verificationVerdictsPath, { force: true });
-      const verification = await runAgent({
-        agent: options.reviewer.agent,
-        cwd: options.worktreePath,
-        prompt: reReviewPrompt(
-          options.baseRef,
-          verificationVerdictsPath,
-          targetedFindingsText,
-          options.reviewer.agent,
-          options.language,
-          options.promptTemplates?.["re-review"].content,
-        ),
-        model: options.reviewer.model,
-        reasoning: options.reviewer.reasoning,
-        gitDirectory: options.gitDirectory,
-        log: options.log,
-        logName: verificationLogName,
-        idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
-        isolationProvider: options.config.ISOLATION_PROVIDER,
-        excludedTools: options.config.EXCLUDED_TOOLS,
-        prefix: `${key}:verification`,
-        language: options.language,
-        session: options.session,
-        writableDirectories: [options.log.directory],
-      });
-      if (verification.exitCode !== 0 || verification.status !== "completed") {
-        return {
-          passed: false,
-          attempt: {
-            task: options.task,
-            accepted: false,
-            summary: localize(
-              options.language,
-              `Verification phase failed: ${verification.summary}`,
-              `Этап верификации завершился ошибкой: ${verification.summary}`,
-            ),
-            worktreePath: options.worktreePath,
-            branch: options.branch,
-            logName: verificationLogName,
-            ...unusableSelection(verification, options.reviewer),
-          },
-        };
-      }
-      try {
-        const verdictsText = await readFile(verificationVerdictsPath, "utf8");
-        const verdicts = parseVerificationVerdicts(
-          verdictsText,
-          activeBlockingFindings.length,
-        );
-        const unresolvedFindings = activeBlockingFindings.filter(
-          (_finding, index) => verdicts[index]?.verdict === "unresolved",
-        );
-        if (unresolvedFindings.length > 0) {
-          if (round < options.config.MAX_REMEDIATION_ROUNDS) {
-            activeBlockingFindings = unresolvedFindings;
-            continue;
-          }
-          return {
-            passed: false,
-            attempt: {
-              task: options.task,
-              accepted: false,
-              summary: unresolvedVerificationSummary({
-                findings: activeBlockingFindings,
-                verdicts,
-                rounds: round,
-                language: options.language,
-              }),
-              worktreePath: options.worktreePath,
-              branch: options.branch,
-              logName: verificationLogName,
-            },
-          };
-        }
-      } catch {
-        return {
-          passed: false,
-          attempt: {
-            task: options.task,
-            accepted: false,
-            summary: localize(
-              options.language,
-              "Verification phase failed: the verdicts file is missing, invalid, or does not match the original findings.",
-              "Этап верификации завершился ошибкой: файл вердиктов отсутствует, некорректен или не соответствует исходным замечаниям.",
-            ),
-            worktreePath: options.worktreePath,
-            branch: options.branch,
-            logName: verificationLogName,
-          },
-        };
-      }
-      break;
-    }
-  }
-  return { passed: true };
-};
-
 export const attemptWork = async (options: {
   cwd: string;
   worktreesRoot: string;
@@ -710,10 +348,14 @@ export const attemptWork = async (options: {
   language: Language;
   /** Where accepted attempts are persisted; omit to disable resumption. */
   stateRoot?: string;
+  /** Where this task's agent invocations are booked; omit to leave unmeasured. */
+  metrics?: RunMetrics;
 }): Promise<Attempt> => {
   const key = options.task.id.toLowerCase();
   const logName = options.task.id;
   const executionTier = options.task.executionTier ?? "standard";
+  const reviewDepth = reviewDepthForTier(options.config, executionTier);
+  const providerLimit = createProviderLimitTracker();
   const target = resolveWorkerModel(
     options.config,
     executionTier,
@@ -743,9 +385,86 @@ export const attemptWork = async (options: {
         identity,
       }),
       async (session) => {
+        /**
+         * The tail every accepted implementation shares: announce a lightened
+         * path or run the review stage, then validate and record the attempt.
+         * `taskSummary` is what the session that produced the work reported,
+         * and `finishLogName` names the log the finished attempt points at.
+         */
+        const reviewAndFinish = async (
+          taskSummary: string,
+          finishLogName: string,
+        ): Promise<Attempt> => {
+          let lightPathNote: string | undefined;
+          if (options.config.REVIEW_ENABLED && reviewDepth === "off") {
+            lightPathNote = await reportLightTierReview({
+              taskId: options.task.id,
+              mode: "off",
+              unaddressed: [],
+              language: options.language,
+              log: options.log,
+              logName,
+            });
+          }
+          if (options.config.REVIEW_ENABLED && reviewDepth !== "off") {
+            const reviewer = resolveReviewerModel(options.config, executionTier);
+            const verifier = resolveVerifierModel(options.config, executionTier);
+            const reviewResult = await runReviewStage({
+              task: options.task,
+              worktreePath: worktree.path,
+              branch: worktree.branch,
+              baseRef: options.baseRef,
+              key,
+              logName,
+              config: options.config,
+              gitDirectory: options.gitDirectory,
+              language: options.language,
+              log: options.log,
+              worker: target,
+              reviewer,
+              verifier,
+              ...(options.promptTemplates
+                ? { promptTemplates: options.promptTemplates }
+                : {}),
+              ...(options.metrics ? { metrics: options.metrics } : {}),
+              session,
+              taskSummary,
+              providerLimit,
+              reviewDepth,
+            });
+            if (!reviewResult.passed) {
+              return { ...reviewResult.attempt, ...providerLimit.outcome };
+            }
+            lightPathNote = reviewResult.note;
+          }
+          return await finishAcceptedAttempt({
+            task: options.task,
+            summary: withLightTierNote(taskSummary, lightPathNote),
+            worktreePath: worktree.path,
+            branch: worktree.branch,
+            cwd: worktree.path,
+            config: options.config,
+            gitDirectory: options.gitDirectory,
+            language: options.language,
+            log: options.log,
+            logName: finishLogName,
+            baseRef: options.baseRef,
+            ...(options.stateRoot ? { stateRoot: options.stateRoot } : {}),
+            ...(options.promptTemplates
+              ? { promptTemplates: options.promptTemplates }
+              : {}),
+            ...(options.metrics ? { metrics: options.metrics } : {}),
+            session,
+            providerLimit,
+          });
+        };
         const reusedDirtyWorktree =
           !worktree.created && !(await worktreeClean(worktree.path));
-        if (worktree.created && options.config.WORKTREE_SETUP_COMMAND) {
+        const worktreeSetupNeeded =
+          Boolean(options.config.WORKTREE_SETUP_COMMAND) &&
+          (worktree.created ||
+            !(await worktreeSetupComplete(worktree.path)));
+        if (worktreeSetupNeeded) {
           const setup = await runProjectCommand({
             command: options.config.WORKTREE_SETUP_COMMAND,
             cwd: worktree.path,
@@ -758,6 +477,7 @@ export const attemptWork = async (options: {
               `Worktree setup failed:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
             );
           }
+          await markWorktreeSetupComplete(worktree.path);
         }
         if (!worktree.created) {
           const resumed = await resumeAttemptCheckpoint({
@@ -787,7 +507,9 @@ export const attemptWork = async (options: {
               ...(options.promptTemplates
                 ? { promptTemplates: options.promptTemplates }
                 : {}),
+              ...(options.metrics ? { metrics: options.metrics } : {}),
               session,
+              providerLimit,
             });
           }
           // Reused worktrees hold a local copy of the base that does not move on
@@ -821,6 +543,9 @@ export const attemptWork = async (options: {
               ...(options.promptTemplates
                 ? { promptTemplate: options.promptTemplates.merge }
                 : {}),
+              ...(options.metrics ? { metrics: options.metrics } : {}),
+              taskId: options.task.id,
+              stage: "merge",
             });
             if (reusedDirtyWorktree) {
               await commitWorktreeChanges(
@@ -841,48 +566,10 @@ export const attemptWork = async (options: {
                   branch: worktree.branch,
                   logName: "integration",
                   dirtyWorktree: true,
+                  ...providerLimit.outcome,
                 };
               }
-              if (options.config.REVIEW_ENABLED) {
-                const reviewer = resolveReviewerModel(options.config, executionTier);
-                const reviewResult = await runReviewStage({
-                  task: options.task,
-                  worktreePath: worktree.path,
-                  branch: worktree.branch,
-                  baseRef: options.baseRef,
-                  key,
-                  logName,
-                  config: options.config,
-                  gitDirectory: options.gitDirectory,
-                  language: options.language,
-                  log: options.log,
-                  worker: target,
-                  reviewer,
-                  ...(options.promptTemplates
-                    ? { promptTemplates: options.promptTemplates }
-                    : {}),
-                  session,
-                });
-                if (!reviewResult.passed) return reviewResult.attempt;
-              }
-              return finishAcceptedAttempt({
-                task: options.task,
-                summary,
-                worktreePath: worktree.path,
-                branch: worktree.branch,
-                cwd: worktree.path,
-                config: options.config,
-                gitDirectory: options.gitDirectory,
-                language: options.language,
-                log: options.log,
-                logName: "integration",
-                baseRef: options.baseRef,
-                ...(options.stateRoot ? { stateRoot: options.stateRoot } : {}),
-                ...(options.promptTemplates
-                  ? { promptTemplates: options.promptTemplates }
-                  : {}),
-                session,
-              });
+              return await reviewAndFinish(summary, "integration");
             }
           }
         }
@@ -909,6 +596,14 @@ export const attemptWork = async (options: {
           language: options.language,
           session,
         });
+        providerLimit.observe(agent);
+        recordAgentRun(options.metrics, {
+          taskId: options.task.id,
+          stage: "task",
+          agent: target.agent,
+          model: target.model,
+          result: agent,
+        });
         if (agent.exitCode === 0 && agent.status === "completed") {
           await commitWorktreeChanges(
             worktree.path,
@@ -931,49 +626,11 @@ export const attemptWork = async (options: {
             logName,
             ...(dirtyWorktree ? { dirtyWorktree: true } : {}),
             ...unusableSelection(agent, target),
+            ...providerLimit.outcome,
           };
         }
 
-        if (options.config.REVIEW_ENABLED) {
-          const reviewer = resolveReviewerModel(options.config, executionTier);
-          const reviewResult = await runReviewStage({
-            task: options.task,
-            worktreePath: worktree.path,
-            branch: worktree.branch,
-            baseRef: options.baseRef,
-            key,
-            logName,
-            config: options.config,
-            gitDirectory: options.gitDirectory,
-            language: options.language,
-            log: options.log,
-            worker: target,
-            reviewer,
-            ...(options.promptTemplates
-              ? { promptTemplates: options.promptTemplates }
-              : {}),
-            session,
-          });
-          if (!reviewResult.passed) return reviewResult.attempt;
-        }
-        return finishAcceptedAttempt({
-          task: options.task,
-          summary: agent.summary,
-          worktreePath: worktree.path,
-          branch: worktree.branch,
-          cwd: worktree.path,
-          config: options.config,
-          gitDirectory: options.gitDirectory,
-          language: options.language,
-          log: options.log,
-          logName,
-          baseRef: options.baseRef,
-          ...(options.stateRoot ? { stateRoot: options.stateRoot } : {}),
-          ...(options.promptTemplates
-            ? { promptTemplates: options.promptTemplates }
-            : {}),
-          session,
-        });
+        return await reviewAndFinish(agent.summary, logName);
       },
     );
   } catch (error) {
@@ -983,6 +640,7 @@ export const attemptWork = async (options: {
       summary: error instanceof Error ? error.message : String(error),
       worktreePath: join(options.worktreesRoot, key),
       branch: `lfi/${key}`,
+      ...providerLimit.outcome,
     };
   }
 };

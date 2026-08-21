@@ -2,12 +2,13 @@ import { access } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { Language } from "./i18n.js";
-import { localize } from "./i18n.js";
+import { localize, pluralizeRu } from "./i18n.js";
 import type { OriginRefresh } from "./git.js";
 import type { RunOutput } from "./logs.js";
 import type { ExecutionTier } from "./execution-tier.js";
 import type { ReasoningEffort } from "./config.js";
 import type { AgentModel } from "./config.js";
+import { formatRunMetrics, type RunMetricsReport } from "./run-metrics.js";
 
 const majorRule = "=".repeat(50);
 const minorRule = "-".repeat(50);
@@ -250,6 +251,64 @@ export const printIntegrationFailed = async (
   );
 };
 
+/**
+ * The block that tells the user a light tier task took the lightened path.
+ * Without it the lower bar would be invisible: the task simply lands accepted
+ * with no sign that blocking findings went unaddressed.
+ */
+export const lightTierReviewNotice = (
+  language: Language,
+  id: string,
+  mode: "advisory" | "off",
+  unaddressed: readonly string[],
+): string[] => {
+  if (mode === "off") {
+    return [localize(
+      language,
+      `${id}: light tier — the review stage was skipped (LIGHT_TIER_REVIEW=off).`,
+      `${id}: уровень light — этап ревью пропущен (LIGHT_TIER_REVIEW=off).`,
+    )];
+  }
+  const count = unaddressed.length;
+  const head = localize(
+    language,
+    `${id}: light tier — review ran without remediation (LIGHT_TIER_REVIEW=advisory);`,
+    `${id}: уровень light — ревью выполнено без цикла исправления (LIGHT_TIER_REVIEW=advisory);`,
+  );
+  if (count === 0) {
+    return [`${head} ${localize(
+      language,
+      "no blocking findings were reported.",
+      "блокирующих замечаний нет.",
+    )}`];
+  }
+  const kept = localize(
+    language,
+    `${count} blocking ${count === 1 ? "finding" : "findings"} ${count === 1 ? "was" : "were"} kept as advisory and left unaddressed:`,
+    `${count} ${pluralizeRu(
+      count,
+      "блокирующее замечание",
+      "блокирующих замечания",
+      "блокирующих замечаний",
+    )} ${
+      count % 10 === 1 && count % 100 !== 11
+        ? "записано как совещательное и не отработано:"
+        : "записаны как совещательные и не отработаны:"
+    }`,
+  );
+  return [`${head} ${kept}`, ...unaddressed.map((text) => `      - ${text}`)];
+};
+
+export const printLightTierReviewNotice = (
+  output: RunOutput,
+  language: Language,
+  id: string,
+  mode: "advisory" | "off",
+  unaddressed: readonly string[],
+): void => {
+  output.log(`    ${lightTierReviewNotice(language, id, mode, unaddressed).join("\n")}`);
+};
+
 const taskLogName = (id: string): string =>
   id.startsWith("#") ? `issue-${id.slice(1)}` : id;
 
@@ -273,6 +332,32 @@ export const reportUnavailableModelSkip = (
   return summary;
 };
 
+/**
+ * Announces that the provider's usage/session allowance is exhausted and the
+ * run is stopping rather than continuing to spend attempts that will fail
+ * for the same reason. `resetHint`, when the provider named one, is its own
+ * unparsed text (e.g. "3:40pm (Europe/Moscow)") — LFI never tries to parse
+ * or wait it out itself.
+ */
+export const reportProviderLimitStop = (
+  output: RunOutput,
+  language: Language,
+  resetHint: string | undefined,
+): void => {
+  const message = resetHint
+    ? localize(
+        language,
+        `Provider usage limit reached; the run is stopping and will not start new tasks. It resets ${resetHint}.`,
+        `Лимит провайдера исчерпан; запуск остановлен и не будет начинать новые задачи. Сброс: ${resetHint}.`,
+      )
+    : localize(
+        language,
+        "Provider usage limit reached; the run is stopping and will not start new tasks.",
+        "Лимит провайдера исчерпан; запуск остановлен и не будет начинать новые задачи.",
+      );
+  output.error(message);
+};
+
 export const printRunSummary = async (
   output: RunOutput,
   language: Language,
@@ -280,6 +365,7 @@ export const printRunSummary = async (
   unresolved: readonly [string, string][],
   logsRoot: string,
   validationPending: ReadonlySet<string> = new Set(),
+  metrics?: RunMetricsReport,
 ): Promise<void> => {
   const title = localize(language, "Summary", "Итог");
   const lines: string[] = [];
@@ -324,6 +410,14 @@ export const printRunSummary = async (
   if (lines.length === 0) {
     lines.push(
       `  ${localize(language, "No runnable tasks", "Нет доступных задач")}`,
+    );
+  }
+  // A run that called no agent has nothing to account for, and an empty block
+  // would only add noise to the summary it is meant to explain.
+  if (metrics && metrics.totals.calls > 0) {
+    lines.push(
+      "",
+      ...formatRunMetrics(metrics, language).map((line) => `  ${line}`),
     );
   }
   output.log(section(minorRule, title, lines.join("\n")));

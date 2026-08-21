@@ -7,6 +7,11 @@ import test from "node:test";
 import { DEFAULT_CONFIG, serializeEnvConfig } from "../src/config.js";
 import { runCommand } from "../src/process.js";
 import { runLfi } from "../src/runner.js";
+import { useFixtureSkillRoot } from "./support.js";
+
+// Prompt rendering inlines skill bodies, so stock templates need a skill root
+// that does not depend on what this machine has installed.
+useFixtureSkillRoot();
 
 const fixture = async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-delivered-work-"));

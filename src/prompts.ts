@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import {
 } from "./agent-provider.js";
 import type { Language } from "./i18n.js";
 import type { WorkItem } from "./runner-types.js";
+import { inlineSkillPlaceholders } from "./skills.js";
 
 const completionContractCopy: Record<Language, string> = {
   en: `End your final response with this LFI completion block, using exactly these tags and a JSON object with exactly the two fields shown:
@@ -29,46 +31,94 @@ ${completionBlockClose}
 
 export const defaultTaskPrompt = (language: "en" | "ru"): string =>
   language === "ru"
-    ? `Приступай к реализации: {{TASK_ID}}
+    ? `${skillPlaceholder("tdd")} — веди реализацию этим циклом, где возможно.
+
+Приступай к реализации: {{TASK_ID}}
 
 Документ задачи: {{ISSUE_URL}}
 
-Реализуй задачу. Используй ${skillPlaceholder("tdd")} где возможно.
+Реализуй задачу.
 
 Поправки к скиллам для автономного запуска (пользователя в сессии нет, вопросы задавать некому):
 - Швы (seams) для тестов определи самостоятельно из текста задачи и спеки и считай их согласованными; предпочитай публичные интерфейсы критических путей.
 - Не проводи code review и не вызывай skill code-review: независимое ревью — отдельный этап пайплайна после завершения задачи.
 
-Регулярно запускай typecheck и точечные тестовые файлы; полную проверку репозитория после ревью запускает LFI.
+Запускай только узкие проверки затронутого модуля и точечные тестовые файлы; не запускай проверки уровня всего репозитория (полный прогон тестов, общий линт, общий тайпчек) — их после ревью выполняет LFI.
+
+Рабочая директория не сохраняется между вызовами инструментов: указывай пути от корня worktree или начинай команду с явного \`cd\`.
 
 Все необходимые локальные изменения в рамках задачи заранее разрешены. Работай только в текущем worktree. Production deploy и SSH запрещены.
 `
-    : `Start implementing: {{TASK_ID}}
+    : `${skillPlaceholder("tdd")} — drive the implementation with this loop where possible.
+
+Start implementing: {{TASK_ID}}
 
 Task document: {{ISSUE_URL}}
 
-Implement the task. Use ${skillPlaceholder("tdd")} where possible.
+Implement the task.
 
 Skill adjustments for this autonomous run (no user is present in the session, so there is no one to ask):
 - Choose the test seams yourself from the task text and spec and treat them as agreed; prefer public interfaces on critical paths.
 - Do not perform a code review and do not invoke the code-review skill: an independent review runs as a separate pipeline phase after the task completes.
 
-Run typechecking and focused test files regularly; LFI runs repository-wide validation after review.
+Run only narrow checks scoped to the affected module and focused test files; do not run repository-wide checks (the full test suite, full lint, full typecheck) — LFI runs those after review.
+
+The working directory does not persist between tool calls: use paths relative to the worktree root, or start each command with an explicit \`cd\`.
 
 All local changes required by the task are pre-approved. Work only in the current worktree. Production deploy and SSH are forbidden.
 `;
 
 /**
- * Superseded stock task prompts. Repeated init must recognise them as
- * unmodified defaults so it can upgrade them to the current text instead of
- * treating them as user customisations.
+ * Line endings are normalized to LF before hashing. A stock template saved by
+ * a Windows editor may come back as CRLF; without normalizing, the same text
+ * would hash differently depending on the user's OS and `lfi init` would
+ * treat an untouched stock file as a custom one. Hashing (rather than the
+ * old verbatim-string storage) makes this a one-line policy instead of a
+ * per-literal concern.
  */
-export const legacyDefaultTaskPrompts: readonly string[] = [
-  "Приступай к реализации: {{TASK_ID}}\n\nИспользуй {{SKILL:implement}}.\n\nВсе необходимые локальные изменения в рамках задачи заранее разрешены. Работай только в текущем worktree. Production deploy и SSH запрещены.\n",
-  "Start implementing: {{TASK_ID}}\n\nUse {{SKILL:implement}}.\n\nAll local changes required by the task are pre-approved. Work only in the current worktree. Production deploy and SSH are forbidden.\n",
-  "Приступай к реализации: {{TASK_ID}}\n\nРеализуй задачу. Используй {{SKILL:tdd}} где возможно.\n\nПоправки к скиллам для автономного запуска (пользователя в сессии нет, вопросы задавать некому):\n- Швы (seams) для тестов определи самостоятельно из текста задачи и спеки и считай их согласованными; предпочитай публичные интерфейсы критических путей.\n- Не проводи code review и не вызывай skill code-review: независимое ревью — отдельный этап пайплайна после завершения задачи.\n\nРегулярно запускай typecheck и точечные тестовые файлы; полный прогон тестов — один раз в конце.\n\nВсе необходимые локальные изменения в рамках задачи заранее разрешены. Работай только в текущем worktree. Production deploy и SSH запрещены.\n",
-  "Start implementing: {{TASK_ID}}\n\nImplement the task. Use {{SKILL:tdd}} where possible.\n\nSkill adjustments for this autonomous run (no user is present in the session, so there is no one to ask):\n- Choose the test seams yourself from the task text and spec and treat them as agreed; prefer public interfaces on critical paths.\n- Do not perform a code review and do not invoke the code-review skill: an independent review runs as a separate pipeline phase after the task completes.\n\nRun typechecking and focused test files regularly; run the full test suite once at the end.\n\nAll local changes required by the task are pre-approved. Work only in the current worktree. Production deploy and SSH are forbidden.\n",
-];
+const normalizeLineEndings = (text: string): string => text.replace(/\r\n/gu, "\n");
+
+/**
+ * Fingerprint used to recognise a stock prompt template without storing its
+ * full text. Exported so the hash of a prompt version being superseded can be
+ * computed once — e.g. `node -e 'import("./dist/prompts.js").then(({hashPromptText}) => console.log(hashPromptText(`...`)))'`
+ * — and pasted into the matching `legacyDefault*PromptHashes` set below.
+ *
+ * Procedure for editing a stock prompt's wording (defaultTaskPrompt,
+ * defaultReviewPrompt, defaultReReviewPrompt, or defaultMergePrompt):
+ * 1. Before changing the text, compute hashPromptText(<text about to be
+ *    replaced>).
+ * 2. Add that hash to the matching legacyDefault*PromptHashes set below.
+ * 3. Only then change the wording.
+ * Skipping steps 1-2 means `lfi init` stops recognising the old version as
+ * stock and starts treating users who still have it as having customised
+ * their template — it will be left alone instead of silently upgraded.
+ */
+export const hashPromptText = (text: string): string =>
+  createHash("sha256").update(normalizeLineEndings(text), "utf8").digest("hex");
+
+/** True when `text` hashes to one of `hashes` (built-in defaults or recorded legacy versions). */
+export const isKnownStockPromptText = (
+  hashes: ReadonlySet<string>,
+  text: string,
+): boolean => hashes.has(hashPromptText(text));
+
+/**
+ * Hashes of superseded stock task prompts. Repeated init must recognise them
+ * as unmodified defaults so it can upgrade them to the current text instead
+ * of treating them as user customisations. See hashPromptText for the
+ * procedure to add an entry here.
+ */
+export const legacyDefaultTaskPromptHashes: ReadonlySet<string> = new Set([
+  "bddc404b84f7cc95bb770373e9ff44d9337e4230d34b75dc9fb777ebc82d953c",
+  "44ae0645da9b8ceb333db0a56dcde20c0519378943dc3dc4ad9eb028bcc84861",
+  "9bb6a30d657966ace9d8f1c5807fab6e9703cdfbce4ca7f64f641f964f196b44",
+  "ceecead4ff8478190d5cdd2ea442ca286f092fd38a71ca47a4ce3bce9bf94f35",
+  "f8c29dc01ca0fb4e8bfe29be5a645d14351724163a0ebd76c6d9e57ed93a859a",
+  "e9f0614a59a265310d3c26b0b197bde135c7afae7686d8b004eef4edc8105bde",
+  "406ec81ec8ab0e6403f35586930031e8f30874063e38bd284c0772e5ce6c429c",
+  "7830871389b69baf3ccae640a5d08655d2c0f2111289336694462a933e03ad98",
+]);
 
 export type PromptPhase =
   | "task"
@@ -97,88 +147,170 @@ const promptPhases = [
 
 export const defaultReviewPrompt = (language: Language): string =>
   language === "ru"
-    ? `Проведи независимое ревью уже зафиксированных изменений в текущем worktree.
+    ? `${skillPlaceholder("code-review")} — проверяй diff относительно указанного base ref по этому скиллу.
 
-Используй ${skillPlaceholder("code-review")} для проверки diff относительно указанного base ref.
+Проведи независимое ревью уже зафиксированных изменений в текущем worktree.
 
 Base ref: {{BASE_REF}}
 
-Прочитай применимые файлы AGENTS.md до начала ревью. Оценивай каждое замечание по его оси: "standards" — изменение нарушает применимые AGENTS.md или конвенции окружающего кода; "spec" — изменение не делает того, что требует его задача.
+Задача: {{TASK_ID}}
+Документ задачи: {{ISSUE_URL}}
+Итог реализации (summary исполнителя): {{TASK_SUMMARY}}
+
+Прочитай документ задачи и применимые файлы AGENTS.md до начала ревью. Оценивай каждое замечание по его оси: "standards" — изменение нарушает применимые AGENTS.md или конвенции окружающего кода; "spec" — изменение не делает того, что требует его задача.
 
 Не требуй украшательств: предпочитай замечания, которые снижают сложность или исправляют реальные дефекты, и не проси хитроумности, спекулятивной общности или стилистических правок, которым не следует окружающий код.
 `
-    : `Review the committed changes in the current worktree independently.
+    : `${skillPlaceholder("code-review")} — review the diff against the specified base ref with this skill.
 
-Use ${skillPlaceholder("code-review")} to review the diff against the specified base ref.
+Review the committed changes in the current worktree independently.
 
 Base ref: {{BASE_REF}}
 
-Read the applicable AGENTS.md files before reviewing. Judge each finding on its axis: "standards" means the change violates the applicable AGENTS.md files or the conventions of the surrounding code; "spec" means the change does not do what its task asks.
+Task: {{TASK_ID}}
+Task document: {{ISSUE_URL}}
+Implementer's summary: {{TASK_SUMMARY}}
+
+Read the task document and the applicable AGENTS.md files before reviewing. Judge each finding on its axis: "standards" means the change violates the applicable AGENTS.md files or the conventions of the surrounding code; "spec" means the change does not do what its task asks.
 
 Do not demand embellishments: prefer findings that reduce complexity or fix real defects, and do not ask for cleverness, speculative generality, or style changes the surrounding code does not follow.
 `;
 
+/**
+ * Hashes of superseded stock review prompts. The skill placeholder used to
+ * sit mid-text, where pi leaves it unexpanded, so repeated init must
+ * recognise them and upgrade them to the current text.
+ */
+export const legacyDefaultReviewPromptHashes: ReadonlySet<string> = new Set([
+  "41a431b275440ab21a0558479152358f4e14a44800c2f42e1e8a2cc43c7ecac4",
+  "58b21c62f87a39a05e138aa555badb096559e9f05fc127b31c5c208837d8acf7",
+  "55d5c5096a2ec5bb2e793b05e660ea21018aef2a2f22b6ab4f8ac0226713fb5f",
+  "cb5f488e557e67549718dfbe737817e18a3a0446a215ecd3121ee1c34f60ec8f",
+]);
+
 export const defaultRemediationPrompt = (language: Language): string =>
   language === "ru"
     ? `Исправь блокирующие замечания независимого ревью в текущем worktree.
+
+Задача: {{TASK_ID}}
+Документ задачи: {{ISSUE_URL}}
+Итог реализации (summary исполнителя): {{TASK_SUMMARY}}
 
 Замечания ниже переданы дословно:
 {{FINDINGS}}
 `
     : `Remediate the blocking findings from an independent review in the current worktree.
 
+Task: {{TASK_ID}}
+Task document: {{ISSUE_URL}}
+Implementer's summary: {{TASK_SUMMARY}}
+
 The findings below are passed verbatim:
 {{FINDINGS}}
 `;
+
+/**
+ * Hashes of superseded stock remediation prompts. remediation.md had no
+ * legacy set before task B1 added the task-context placeholders — see
+ * hashPromptText for the procedure to keep this current going forward.
+ */
+export const legacyDefaultRemediationPromptHashes: ReadonlySet<string> = new Set([
+  "aa8182de190bb992f5d862fdc249de57cd2a7f8b79a63ab34a733f8ad17aceed",
+  "4f43e91d13ae65c3504b1131d14a60c1c4a25c4ecacbe06ada511c505c87a97e",
+]);
 
 export const defaultReReviewPrompt = (language: Language): string =>
   language === "ru"
     ? `Проверь, устранено ли каждое исходное блокирующее замечание в зафиксированном исправлении. Не ищи новые проблемы и не расширяй проверку.
 
 Base ref: {{BASE_REF}}
+
+Задача: {{TASK_ID}}
+Документ задачи: {{ISSUE_URL}}
+Итог реализации (summary исполнителя): {{TASK_SUMMARY}}
 `
     : `Verify whether the committed remediation resolved each original blocking finding. Do not search for new problems or broaden the verification.
 
 Base ref: {{BASE_REF}}
+
+Task: {{TASK_ID}}
+Task document: {{ISSUE_URL}}
+Implementer's summary: {{TASK_SUMMARY}}
 `;
 
-export const legacyDefaultReReviewPrompts: readonly string[] = [
-  `Проведи одно точечное повторное ревью зафиксированного исправления. Проверь только исходные замечания ниже и риск регрессии в исправленной области; не расширяй ревью.
-
-Base ref: {{BASE_REF}}
-
-Исходные замечания (дословно):
-{{FINDINGS}}
-`,
-  `Perform one targeted re-review of the committed remediation. Check only the original findings below and regression risk in the remediated area; do not broaden the review.
-
-Base ref: {{BASE_REF}}
-
-Original findings (verbatim):
-{{FINDINGS}}
-`,
-];
+export const legacyDefaultReReviewPromptHashes: ReadonlySet<string> = new Set([
+  "55707873047aaa2856adbdd012958e17db47c32008a54114dbc98adf025d0b15",
+  "77082ee126a91d5b2a472ab86a662b76b48be1529af28d16f9e8a4b34373f457",
+  "fc054864a5d61b979b6c8387301b6fe58db47a809c93cfd2acf906023a49b042",
+  "41f9a7d2763104944f0268fb8efe800d0943f8d2c0d0be89ee19a0cd27e23f3f",
+]);
 
 export const defaultMergePrompt = (language: Language): string =>
   language === "ru"
-    ? `Разреши текущую проблему интеграции в этом worktree.
+    ? `${skillPlaceholder("resolving-merge-conflicts")} — разрешай конфликты по этому скиллу, когда выполняется merge.
 
-Используй ${skillPlaceholder("resolving-merge-conflicts")}, когда выполняется merge. Сохрани оба
+Разреши текущую проблему интеграции в этом worktree. Сохрани оба
 намерения, запусти проверку и никогда не прерывай merge, не выполняй deploy,
 не используй SSH, не делай force-push и не затрагивай production.
 
 Контекст:
 {{INTEGRATION_CONTEXT}}
 {{ALLOWED_PATHS}}`
-    : `Resolve the current integration problem in this worktree.
+    : `${skillPlaceholder("resolving-merge-conflicts")} — resolve the conflicts with this skill when a merge is in progress.
 
-Use ${skillPlaceholder("resolving-merge-conflicts")} when a merge is in progress. Preserve both
+Resolve the current integration problem in this worktree. Preserve both
 intents, run validation, and never abort the merge, deploy, use SSH, force-push,
 or touch production.
 
 Context:
 {{INTEGRATION_CONTEXT}}
 {{ALLOWED_PATHS}}`;
+
+/**
+ * Hashes of superseded stock merge prompts, kept for the same reason as the
+ * review ones.
+ */
+export const legacyDefaultMergePromptHashes: ReadonlySet<string> = new Set([
+  "e18087f62b6a652e484f60e9f21f632b6e01b98414fe6eb8874ae85ba3ecd922",
+  "62ce49c481668bf0b80e306ee3b38b65b6a08350a3ffedf80784abbb30c85e07",
+]);
+
+/**
+ * Per-phase "is this file an untouched stock template" hash sets: the
+ * current en/ru defaults plus every recorded legacy version. `lfi init`
+ * (writeDefaultPromptTemplates) uses these to tell an unmodified stock file
+ * apart from a user's own text — see hashPromptText for how to keep a set
+ * current when a stock prompt's wording changes.
+ */
+export const stockTaskPromptHashes: ReadonlySet<string> = new Set([
+  hashPromptText(defaultTaskPrompt("en")),
+  hashPromptText(defaultTaskPrompt("ru")),
+  ...legacyDefaultTaskPromptHashes,
+]);
+
+export const stockReviewPromptHashes: ReadonlySet<string> = new Set([
+  hashPromptText(defaultReviewPrompt("en")),
+  hashPromptText(defaultReviewPrompt("ru")),
+  ...legacyDefaultReviewPromptHashes,
+]);
+
+export const stockRemediationPromptHashes: ReadonlySet<string> = new Set([
+  hashPromptText(defaultRemediationPrompt("en")),
+  hashPromptText(defaultRemediationPrompt("ru")),
+  ...legacyDefaultRemediationPromptHashes,
+]);
+
+export const stockReReviewPromptHashes: ReadonlySet<string> = new Set([
+  hashPromptText(defaultReReviewPrompt("en")),
+  hashPromptText(defaultReReviewPrompt("ru")),
+  ...legacyDefaultReReviewPromptHashes,
+]);
+
+export const stockMergePromptHashes: ReadonlySet<string> = new Set([
+  hashPromptText(defaultMergePrompt("en")),
+  hashPromptText(defaultMergePrompt("ru")),
+  ...legacyDefaultMergePromptHashes,
+]);
 
 const defaultPromptTemplates = (language: Language): Record<PromptPhase, string> => ({
   task: defaultTaskPrompt(language),
@@ -251,16 +383,40 @@ const directSkillReference = /\$([A-Za-z0-9][A-Za-z0-9-]*)/gu;
 
 const templatePlaceholder = /\{\{([^{}]*)\}\}/gu;
 
+const taskContextPlaceholders = ["TASK_ID", "ISSUE_URL", "TASK_SUMMARY"] as const;
+
 const phasePlaceholders: Record<PromptPhase, ReadonlySet<string>> = {
   task: new Set(["ISSUE_URL", "ISSUE_NUMBER", "ISSUE_TITLE", "TASK_ID"]),
-  review: new Set(["BASE_REF", "FINDINGS_FILE"]),
-  remediation: new Set(["FINDINGS"]),
-  "re-review": new Set(["BASE_REF", "FINDINGS_FILE", "FINDINGS"]),
+  review: new Set(["BASE_REF", "FINDINGS_FILE", ...taskContextPlaceholders]),
+  remediation: new Set(["FINDINGS", ...taskContextPlaceholders]),
+  "re-review": new Set(["BASE_REF", "FINDINGS_FILE", "FINDINGS", ...taskContextPlaceholders]),
   merge: new Set(["INTEGRATION_CONTEXT", "ALLOWED_PATHS"]),
 };
 
-const isSkillPlaceholder = (placeholder: string): boolean =>
-  /^SKILL:[A-Za-z0-9][A-Za-z0-9-]*$/u.test(placeholder);
+/**
+ * Task identity LFI already knows by the time it runs the review,
+ * remediation, and re-review phases — passed through so those stages don't
+ * have to rediscover the task by searching the repo. Every field is
+ * optional: callers that have not been wired to supply it yet (see
+ * attempt-work.ts) can omit the whole object, and the corresponding
+ * placeholders render as an empty string instead of failing.
+ */
+export interface PromptTaskContext {
+  taskId?: string;
+  issueUrl?: string;
+  taskSummary?: string;
+}
+
+const taskContextReplacements = (
+  taskContext: PromptTaskContext | undefined,
+): Record<string, string> => ({
+  TASK_ID: taskContext?.taskId ?? "",
+  ISSUE_URL: taskContext?.issueUrl ?? "",
+  TASK_SUMMARY: taskContext?.taskSummary ?? "",
+});
+
+const skillPlaceholderName = (placeholder: string): string | undefined =>
+  /^SKILL:([A-Za-z0-9][A-Za-z0-9-]*)$/u.exec(placeholder)?.[1];
 
 const templateSourcePath = (template: ResolvedPromptTemplate): string =>
   template.source.kind === "built-in" ? "built-in default" : template.source.path;
@@ -282,9 +438,18 @@ export const validatePromptTemplates = (
     }
     for (const match of template.content.matchAll(templatePlaceholder)) {
       const placeholder = match[1] ?? "";
-      if (
-        (phasePlaceholders[phase].has(placeholder) || isSkillPlaceholder(placeholder))
-      ) continue;
+      const skill = skillPlaceholderName(placeholder);
+      if (skill !== undefined) {
+        // Rendering reads the skill body from disk, so an uninstalled name has
+        // to fail here, before a run starts, rather than mid-phase.
+        if (installedSkills.has(skill)) continue;
+        throw new Error(
+          language === "ru"
+            ? `Шаблон prompt ${sourcePath} ссылается на неустановленный skill {{${placeholder}}}. Установите навыки командой \`lfi init\`.`
+            : `Prompt template ${sourcePath} references uninstalled skill {{${placeholder}}}. Install the skills with \`lfi init\`.`,
+        );
+      }
+      if (phasePlaceholders[phase].has(placeholder)) continue;
       throw new Error(
         language === "ru"
           ? `Шаблон prompt ${sourcePath} содержит неизвестный placeholder {{${placeholder}}} для фазы ${phase}.`
@@ -321,17 +486,18 @@ export const renderWorkerPrompt = (
   task: WorkItem,
   agent: AgentProvider,
   language: Language = "en",
+  skillRoot?: string,
 ): string => {
   const identifier = task.id;
   const constraints = workerConstraints(identifier, agent, language);
   const taskHeading = language === "ru" ? "Задача" : "Task";
   const constraintsHeading =
     language === "ru" ? "Ограничения LFI" : "LFI constraints";
-  return `${expandSkillPlaceholders(agent, template
+  return `${inlineSkillPlaceholders(template
   .replaceAll("{{ISSUE_URL}}", task.sourcePath)
   .replaceAll("{{ISSUE_NUMBER}}", String(task.number))
   .replaceAll("{{ISSUE_TITLE}}", task.title)
-  .replaceAll("{{TASK_ID}}", identifier))}
+  .replaceAll("{{TASK_ID}}", identifier), language, skillRoot)}
 
 # ${taskHeading}
 
@@ -346,13 +512,14 @@ ${constraints}
 const renderEditableTemplate = (
   template: string,
   replacements: Readonly<Record<string, string>>,
-  agent: AgentProvider,
+  language: Language,
+  skillRoot?: string,
 ): string => {
   let rendered = template;
   for (const [placeholder, value] of Object.entries(replacements)) {
     rendered = rendered.replaceAll(`{{${placeholder}}}`, value);
   }
-  return expandSkillPlaceholders(agent, rendered).trimEnd();
+  return inlineSkillPlaceholders(rendered, language, skillRoot).trimEnd();
 };
 
 const reviewProtocol = (
@@ -400,31 +567,71 @@ Before completing, write a JSON array to the Verdicts file with one item for eac
 
 ${completionContractCopy.en}`;
 
-export const reviewPrompt = (
-  baseRef: string,
-  findingsPath: string,
-  agent: AgentProvider,
-  language: Language = "en",
-  template: string = defaultReviewPrompt(language),
-): string => {
+/**
+ * What every phase renderer below shares. Named fields rather than a tail of
+ * positional arguments: with the task context added, review took seven
+ * interchangeable strings, and a transposed pair renders a plausible-looking
+ * prompt instead of failing.
+ */
+interface PhasePromptOptions {
+  /** Which CLI runs the phase; the rendered text does not depend on it. */
+  agent: AgentProvider;
+  language?: Language;
+  /** The user's own template for the phase; defaults to the stock one. */
+  template?: string;
+  skillRoot?: string;
+  /** Task identity LFI already knows, so the phase need not rediscover it. */
+  taskContext?: PromptTaskContext;
+}
+
+export interface ReviewPromptOptions extends PhasePromptOptions {
+  baseRef: string;
+  /** Absolute path the reviewer writes its findings to. */
+  findingsPath: string;
+}
+
+export interface RemediationPromptOptions extends Omit<PhasePromptOptions, "agent"> {
+  /** The blocking findings, passed to the worker verbatim. */
+  findings: string;
+  agent?: AgentProvider;
+}
+
+export interface ReReviewPromptOptions extends PhasePromptOptions {
+  baseRef: string;
+  /** Absolute path the verifier writes its verdicts to. */
+  verdictsPath: string;
+  /** The findings being verified, in their original order. */
+  originalFindings: string;
+}
+
+export const reviewPrompt = ({
+  baseRef,
+  findingsPath,
+  language = "en",
+  template = defaultReviewPrompt(language),
+  skillRoot,
+  taskContext,
+}: ReviewPromptOptions): string => {
   if (!isAbsolute(findingsPath)) {
     throw new Error("The review findings file path must be absolute.");
   }
   return `${renderEditableTemplate(template, {
     BASE_REF: baseRef,
     FINDINGS_FILE: findingsPath,
-  }, agent)}
+    ...taskContextReplacements(taskContext),
+  }, language, skillRoot)}
 
 ${reviewProtocol(findingsPath, language)}
 `;
 };
 
-export const remediationPrompt = (
-  findings: string,
-  language: Language = "en",
-  agent: AgentProvider = "codex",
-  template: string = defaultRemediationPrompt(language),
-): string => {
+export const remediationPrompt = ({
+  findings,
+  language = "en",
+  template = defaultRemediationPrompt(language),
+  skillRoot,
+  taskContext,
+}: RemediationPromptOptions): string => {
   const protocol = language === "ru"
     ? `Не добавляй изменения в индекс и не создавай commit: LFI зафиксирует исправления перед верификацией.
 
@@ -432,20 +639,24 @@ ${completionContractCopy.ru}`
     : `Do not stage or commit the remediation: LFI will commit it before verification.
 
 ${completionContractCopy.en}`;
-  return `${renderEditableTemplate(template, { FINDINGS: findings }, agent)}
+  return `${renderEditableTemplate(template, {
+    FINDINGS: findings,
+    ...taskContextReplacements(taskContext),
+  }, language, skillRoot)}
 
 ${protocol}
 `;
 };
 
-export const reReviewPrompt = (
-  baseRef: string,
-  verdictsPath: string,
-  originalFindings: string,
-  agent: AgentProvider,
-  language: Language = "en",
-  template: string = defaultReReviewPrompt(language),
-): string => {
+export const reReviewPrompt = ({
+  baseRef,
+  verdictsPath,
+  originalFindings,
+  language = "en",
+  template = defaultReReviewPrompt(language),
+  skillRoot,
+  taskContext,
+}: ReReviewPromptOptions): string => {
   if (!isAbsolute(verdictsPath)) {
     throw new Error("The verification verdicts file path must be absolute.");
   }
@@ -453,7 +664,8 @@ export const reReviewPrompt = (
     BASE_REF: baseRef,
     FINDINGS_FILE: verdictsPath,
     FINDINGS: originalFindings,
-  }, agent)}
+    ...taskContextReplacements(taskContext),
+  }, language, skillRoot)}
 
 ${verificationProtocol(verdictsPath, originalFindings, language)}
 `;
@@ -513,13 +725,21 @@ const workerConstraints = (
     .map((constraint) => `- ${constraint}`)
     .join("\n");
 
-export const mergerPrompt = (
-  context: string,
-  agent: AgentProvider,
-  language: Language = "en",
-  allowedPaths?: readonly string[],
-  template: string = defaultMergePrompt(language),
-): string => {
+export interface MergerPromptOptions
+  extends Omit<PhasePromptOptions, "taskContext"> {
+  /** What the integration model is asked to resolve, in its own words. */
+  context: string;
+  /** When set, the only paths the merger may touch. */
+  allowedPaths?: readonly string[];
+}
+
+export const mergerPrompt = ({
+  context,
+  language = "en",
+  allowedPaths,
+  template = defaultMergePrompt(language),
+  skillRoot,
+}: MergerPromptOptions): string => {
   const scope = allowedPaths
     ? language === "ru"
       ? `
@@ -545,7 +765,7 @@ ${completionContractCopy.en}`;
   return `${renderEditableTemplate(template, {
     INTEGRATION_CONTEXT: context,
     ALLOWED_PATHS: scope,
-  }, agent)}
+  }, language, skillRoot)}
 
 ${protocol}
 `;
