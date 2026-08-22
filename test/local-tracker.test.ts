@@ -237,3 +237,156 @@ test("status output groups features and localizes blockers", () => {
     "[DONE] LFI-4 — Done",
   ]);
 });
+
+test("reconciliation marks a feature directory whose tasks are all closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-feature-done-"));
+  const feature = join(root, ".scratch", "task-board");
+  const tasks = join(feature, "issues");
+  await mkdir(tasks, { recursive: true });
+  await writeFile(join(feature, "notes.md.txt"), "user material");
+  await writeFile(
+    join(feature, "[SPEC] LFI-69 — task-board.md"),
+    "Type: spec\nBlocked by: None\n\nBoard.\n",
+  );
+  await writeFile(
+    join(tasks, "[DONE] LFI-70 — board-read.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nRead.\n",
+  );
+  await writeFile(
+    join(tasks, "[CANCELLED] LFI-71 — board-filters.md"),
+    "Type: task\nBlocked by: None\nTier: light\n\nFilters.\n",
+  );
+
+  const reconciled = await loadReconciledLocalTracker(join(root, ".scratch"));
+  const completedFeature = join(root, ".scratch", "[DONE 69-71] task-board");
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["[DONE 69-71] task-board"]);
+  assert.deepEqual((await readdir(completedFeature)).sort(), [
+    "[SPEC] LFI-69 — task-board.md",
+    "issues",
+    "notes.md.txt",
+  ]);
+  assert.equal(
+    reconciled.specs[0]?.path,
+    join(completedFeature, "[SPEC] LFI-69 — task-board.md"),
+  );
+  assert.equal(
+    reconciled.tasks.find((task) => task.id === "LFI-70")?.path,
+    join(completedFeature, "issues", "[DONE] LFI-70 — board-read.md"),
+  );
+});
+
+test("a feature directory loses its completion mark when open work returns", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-feature-reopened-"));
+  const feature = join(root, ".scratch", "[DONE 69-70] task-board");
+  const tasks = join(feature, "issues");
+  await mkdir(tasks, { recursive: true });
+  await writeFile(
+    join(feature, "[SPEC] LFI-69 — task-board.md"),
+    "Type: spec\nBlocked by: None\n\nBoard.\n",
+  );
+  await writeFile(
+    join(tasks, "[DONE] LFI-70 — board-read.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nRead.\n",
+  );
+  await writeFile(
+    join(tasks, "[READY] LFI-81 — board-export.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nExport.\n",
+  );
+
+  await loadReconciledLocalTracker(join(root, ".scratch"));
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["task-board"]);
+
+  const reopened = join(root, ".scratch", "task-board", "issues");
+  await rm(join(reopened, "[READY] LFI-81 — board-export.md"));
+  await writeFile(
+    join(reopened, "[DONE] LFI-81 — board-export.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nExport.\n",
+  );
+  await loadReconciledLocalTracker(join(root, ".scratch"));
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["[DONE 69-81] task-board"]);
+});
+
+test("a specification without tasks is never marked complete", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-feature-empty-"));
+  const feature = join(root, ".scratch", "task-board");
+  await mkdir(feature, { recursive: true });
+  await writeFile(
+    join(feature, "[SPEC] LFI-69 — task-board.md"),
+    "Type: spec\nBlocked by: None\n\nBoard.\n",
+  );
+
+  await loadReconciledLocalTracker(join(root, ".scratch"));
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["task-board"]);
+});
+
+test("status marks a feature whose tasks are all closed", () => {
+  const spec = document(69, "spec", "Task board", "[SPEC] LFI-69 — task-board.md");
+  const done = document(70, "task", "Board read", "[DONE] LFI-70 — board-read.md", {
+    spec: "LFI-69",
+    status: "completed",
+  });
+  const cancelled = document(71, "task", "Filters", "[CANCELLED] LFI-71 — filters.md", {
+    spec: "LFI-69",
+    status: "cancelled",
+  });
+  const tracker = {
+    documents: [spec, done, cancelled],
+    tasks: [done, cancelled],
+    specs: [spec],
+  };
+
+  assert.deepEqual(formatLocalStatus(tracker, new Set(), { all: true }), [
+    "Feature: [DONE] LFI-69 — Task board",
+    "[SPEC] LFI-69 — Task board",
+    "[DONE] LFI-70 — Board read",
+    "LFI-71 — Filters · cancelled",
+  ]);
+});
+
+test("reconciliation replaces a hand-written completion mark instead of stacking one", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-feature-remark-"));
+  const feature = join(root, ".scratch", "[DONE] task-board");
+  const tasks = join(feature, "issues");
+  await mkdir(tasks, { recursive: true });
+  await writeFile(join(feature, "diagram.png"), "not an image");
+  await writeFile(
+    join(feature, "[SPEC] LFI-69 — task-board.md"),
+    "Type: spec\nBlocked by: None\n\nBoard.\n",
+  );
+  await writeFile(
+    join(tasks, "[DONE] LFI-70 — board-read.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nRead.\n",
+  );
+
+  await loadReconciledLocalTracker(join(root, ".scratch"));
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["[DONE 69-70] task-board"]);
+  assert.ok(
+    (await readdir(join(root, ".scratch", "[DONE 69-70] task-board")))
+      .includes("diagram.png"),
+  );
+});
+
+test("a colliding feature directory is refused before anything moves", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-feature-collision-"));
+  const scratch = join(root, ".scratch");
+  const feature = join(scratch, "task-board");
+  await mkdir(join(feature, "issues"), { recursive: true });
+  await mkdir(join(scratch, "[DONE 69-70] task-board"), { recursive: true });
+  await writeFile(
+    join(feature, "[SPEC] LFI-69 — task-board.md"),
+    "Type: spec\nBlocked by: None\n\nBoard.\n",
+  );
+  await writeFile(
+    join(feature, "issues", "[DONE] LFI-70 — board-read.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nRead.\n",
+  );
+
+  await assert.rejects(
+    loadReconciledLocalTracker(scratch),
+    /tracker directory already exists/u,
+  );
+  assert.deepEqual((await readdir(scratch)).sort(), [
+    "[DONE 69-70] task-board",
+    "task-board",
+  ]);
+});

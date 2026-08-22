@@ -5,6 +5,63 @@ import type { TrackerDocument } from "./local-tracker.js";
 
 export const TRACKER_ISSUES_DIRECTORY = "issues";
 
+const featureCompletionPrefix = /^\[DONE(?: \d+(?:-\d+)?)?\] /u;
+
+/**
+ * The feature directory's own name, with any completion mark stripped. LFI owns
+ * the mark and never the slug, which stays as the user chose it at creation.
+ */
+const featureDirectorySlug = (name: string): string =>
+  name.replace(featureCompletionPrefix, "");
+
+/**
+ * Everything a feature is made of: its specification and every document filed
+ * under it. The single answer to "which documents is this feature", so that
+ * naming and reporting never disagree about the set they judge.
+ */
+export const featureDocuments = (
+  tracker: { documents: readonly TrackerDocument[] },
+  specification: TrackerDocument,
+): TrackerDocument[] => [
+  specification,
+  ...tracker.documents.filter(
+    (document) => document.spec === specification.id,
+  ),
+];
+
+/**
+ * Whether a feature is complete: it has tasks, and every one of them is closed.
+ * A specification whose tasks are not cut yet is not complete.
+ */
+export const featureIsComplete = (
+  documents: readonly TrackerDocument[],
+): boolean => {
+  const tasks = documents.filter((document) => document.type === "task");
+  return (
+    tasks.length > 0 &&
+    tasks.every(
+      (task) => task.status === "completed" || task.status === "cancelled",
+    )
+  );
+};
+
+/**
+ * The name a feature directory must carry, derived from its documents: the
+ * slug alone while work is open, and the slug behind the span of identifiers it
+ * holds once every task is closed.
+ */
+export const featureDirectoryName = (
+  name: string,
+  documents: readonly TrackerDocument[],
+): string => {
+  const slug = featureDirectorySlug(name);
+  if (!featureIsComplete(documents)) return slug;
+  const numbers = documents.map((document) => document.number);
+  const first = Math.min(...numbers);
+  const last = Math.max(...numbers);
+  return `[DONE ${first === last ? first : `${first}-${last}`}] ${slug}`;
+};
+
 export const trackerMarkdownFiles = async (
   directory: string,
   recursive = false,

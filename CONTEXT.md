@@ -25,6 +25,17 @@ The only executable kind of tracker document: one piece of work an agent can be
 handed and finish.
 _Avoid_: issue, ticket, story
 
+**Feature**:
+A specification together with the tasks that implement it, kept in one
+directory of the tracker.
+_Avoid_: epic, project, folder
+
+**Feature completion**:
+The state of a feature that has at least one task and every task closed — done
+or cancelled. Derived from the tasks, never declared; visible in the feature
+directory's name and lost again the moment an open task appears.
+_Avoid_: archived, closed spec, finished spec
+
 **Execution tier**:
 The judgment a task demands and the cost of getting it wrong, expressed as
 `light`, `standard`, or `deep`. It is a property of the work, deliberately

@@ -1,5 +1,5 @@
 import { access, mkdir, rename } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 
 import {
   loadLocalTracker,
@@ -7,7 +7,11 @@ import {
   type LocalTracker,
   type TrackerDocument,
 } from "./local-tracker.js";
-import { TRACKER_ISSUES_DIRECTORY } from "./tracker-layout.js";
+import {
+  featureDirectoryName,
+  featureDocuments,
+  TRACKER_ISSUES_DIRECTORY,
+} from "./tracker-layout.js";
 import { withLocalRelationships } from "./local-relationships.js";
 import {
   trackerDisplayState,
@@ -38,13 +42,62 @@ const exists = (path: string): Promise<boolean> =>
     () => false,
   );
 
-const featureDirectories = (tracker: LocalTracker): Map<string, string> =>
+/**
+ * Where each feature's directory belongs: its own slug, plus the completion
+ * mark LFI derives from the feature's tasks. A specification sitting at the
+ * tracker root has no directory of its own to mark, so it is left alone and the
+ * placement validator reports it.
+ */
+const featureDirectories = (
+  tracker: LocalTracker,
+): { specification: TrackerDocument; destination: string }[] =>
+  tracker.specs.map((specification) => {
+    const current = dirname(specification.path);
+    const destination =
+      current === tracker.root
+        ? current
+        : join(
+            dirname(current),
+            featureDirectoryName(
+              basename(current),
+              featureDocuments(tracker, specification),
+            ),
+          );
+    return { specification, destination };
+  });
+
+const featureDirectoriesById = (tracker: LocalTracker): Map<string, string> =>
   new Map(
-    tracker.specs.map((specification) => [
+    featureDirectories(tracker).map(({ specification, destination }) => [
       specification.id,
-      dirname(specification.path),
+      destination,
     ]),
   );
+
+const reconcileFeatureDirectories = async (
+  tracker: LocalTracker,
+): Promise<void> => {
+  const moves = featureDirectories(tracker)
+    .map(({ specification, destination }) => ({
+      current: dirname(specification.path),
+      destination,
+    }))
+    .filter((move) => move.current !== move.destination);
+  const sources = new Set(moves.map((move) => move.current));
+  for (const { destination } of moves) {
+    if (sources.has(destination) || !(await exists(destination))) continue;
+    throw new Error(
+      `${destination}: tracker directory already exists / каталог трекера уже существует`,
+    );
+  }
+  for (const { current, destination } of moves) {
+    await rename(current, destination);
+    for (const document of tracker.documents) {
+      if (!document.path.startsWith(`${current}${sep}`)) continue;
+      document.path = join(destination, relative(current, document.path));
+    }
+  }
+};
 
 export const trackerTargetPath = (
   document: TrackerDocument,
@@ -56,7 +109,7 @@ export const trackerTargetPath = (
       "Tracker root is required for reconciliation / для сверки требуется корень трекера",
     );
   }
-  const directories = featureDirectories(tracker);
+  const directories = featureDirectoriesById(tracker);
   const filename = trackerFilename(document, tracker, active);
   if (document.type === "spec") {
     return join(directories.get(document.id)!, filename);
@@ -75,6 +128,12 @@ export const reconcileTrackerFilenames = async (
   tracker: LocalTracker,
   active: ReadonlySet<string>,
 ): Promise<void> => {
+  if (tracker.root === undefined) {
+    throw new Error(
+      "Tracker root is required for reconciliation / для сверки требуется корень трекера",
+    );
+  }
+  await reconcileFeatureDirectories(tracker);
   for (const document of tracker.documents) {
     const destination = trackerTargetPath(document, tracker, active);
     if (destination === document.path) continue;

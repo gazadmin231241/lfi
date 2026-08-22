@@ -11,6 +11,7 @@ import {
   trackerStatusPrefix,
 } from "./tracker-state.js";
 import { loadReconciledLocalTracker } from "./tracker-files.js";
+import { featureDocuments, featureIsComplete } from "./tracker-layout.js";
 
 export type StatusFilter = "ready" | "blocked" | "completed";
 
@@ -91,10 +92,15 @@ export const formatLocalStatus = (
       ...visibleTasks.filter((task) => task.spec === specification.id),
     ].filter(isVisible);
     if (documents.length === 0) return [];
+    const completion = featureIsComplete(
+      featureDocuments(tracker, specification),
+    )
+      ? "[DONE] "
+      : "";
     const heading = localize(
       options.language ?? "en",
-      `Feature: ${specification.id} — ${specification.title}`,
-      `Функция: ${specification.id} — ${specification.title}`,
+      `Feature: ${completion}${specification.id} — ${specification.title}`,
+      `Функция: ${completion}${specification.id} — ${specification.title}`,
     );
     return [heading, ...documents.map(formatDocument)];
   });

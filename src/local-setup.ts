@@ -123,9 +123,13 @@ ${TRACKER_CONTRACT_MARKER}
 Tracker documents live in \`.scratch/\`. A feature has one \`Type: spec\` document in
 \`.scratch/<feature-slug>/\` and its tasks in
 \`.scratch/<feature-slug>/issues/\`; a task without a specification is directly
-in \`.scratch/\`. LFI preserves the feature directory name chosen at creation;
-renaming a specification document does not rename or replace its directory.
-Completed documents stay in place; there is no archive.
+in \`.scratch/\`. LFI preserves the feature slug chosen at creation; renaming a
+specification document does not rename or replace its directory. LFI does own
+the directory's completion mark: once a feature has tasks and all of them are
+\`[DONE]\` or \`[CANCELLED]\`, the directory becomes
+\`[DONE <first>-<last>] <feature-slug>\`, where the numbers span the identifiers
+the directory holds and collapse to a single number when it holds only one. The
+mark disappears again as soon as open work returns to the feature. Completed documents stay in place; there is no archive.
 
 Every tracker document uses the filename
 \`[STATUS] LFI-N — <slug>.md\`. \`[SPEC]\`, \`[READY]\`, \`[RUNNING]\`,
@@ -175,9 +179,15 @@ ${TRACKER_CONTRACT_MARKER}
 Документы трекера находятся в \`.scratch/\`. У функции один документ \`Type: spec\` в
 \`.scratch/<feature-slug>/\`, а её задачи — в
 \`.scratch/<feature-slug>/issues/\`; задача без спецификации находится прямо в
-\`.scratch/\`. LFI сохраняет имя каталога функции, выбранное при создании;
+\`.scratch/\`. LFI сохраняет slug каталога функции, выбранный при создании;
 переименование документа спецификации не переименовывает и не заменяет его
-каталог. Завершённые документы остаются на месте; каталога архива нет.
+каталог. А вот отметкой завершённости каталога управляет сам LFI: когда у
+функции есть задачи и все они \`[DONE]\` или \`[CANCELLED]\`, каталог получает
+имя \`[DONE <первый>-<последний>] <feature-slug>\`, где числа — размах
+идентификаторов, лежащих в каталоге, а при единственном идентификаторе остаётся
+одно число. Отметка снимается, как только в функции снова появляется незакрытая
+работа. Завершённые документы остаются на месте;
+каталога архива нет.
 
 Каждый документ трекера использует имя
 \`[STATUS] LFI-N — <slug>.md\`. \`[SPEC]\`, \`[READY]\`, \`[RUNNING]\`,

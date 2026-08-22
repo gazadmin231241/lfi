@@ -59,14 +59,23 @@ published upstream, so they behave the same in LFI and non-LFI repositories.
     issues/
       [READY] LFI-2 — implement-parser.md
       [DONE] LFI-3 — publish-release.md
+  [DONE 5-7] release-automation/
+    [SPEC] LFI-5 — release-automation.md
+    issues/
+      [DONE] LFI-6 — tag-the-release.md
+      [DONE] LFI-7 — publish-the-notes.md
   [READY] LFI-4 — one-off-maintenance.md
 ```
 
 Each specification has its own directory: its specification document is at the
 root and its tasks are in `issues/`. Tasks without a specification sit directly
-at `.scratch/`. LFI preserves the directory name chosen when the specification
-is created, including when the specification document is renamed. Completed tasks remain beside their specification; there is
-no archive directory. These files are versioned; `.lfi/logs`, `.lfi/state`, and
+at `.scratch/`. LFI preserves the directory slug chosen when the specification
+is created, including when the specification document is renamed. The
+directory's completion mark is LFI's own: once a feature has tasks and every one
+of them is done or cancelled, the directory reads
+`[DONE <first>-<last>] <slug>`, spanning the identifiers it holds, and the mark
+comes off again as soon as open work returns. Completed tasks remain beside
+their specification; there is no archive directory. These files are versioned; `.lfi/logs`, `.lfi/state`, and
 `.lfi/worktrees` remain local. Documents use plain Markdown marker lines and one
 shared `LFI-N` ID sequence. Status is derived only from the filename;
 in-progress and blocked display states are derived from run state and blockers.
