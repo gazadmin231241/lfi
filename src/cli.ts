@@ -26,6 +26,7 @@ import { dryRun, runLfi } from "./runner.js";
 import { installSkills, listSkillStatus, SKILLS_COMMIT } from "./skills.js";
 import { requestShutdown } from "./process.js";
 import { localStatusLines, type StatusFilter } from "./status.js";
+import { parseTaskSelectors } from "./task-selector.js";
 import { LFI_VERSION } from "./version.js";
 
 const args = process.argv.slice(2);
@@ -68,7 +69,7 @@ const printHelp = (language: Language) => {
 Использование:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
-  lfi run [LFI-ID...] [--dry-run]
+  lfi run [LFI-ID|N|N-M...] [--dry-run]
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
@@ -80,7 +81,7 @@ const printHelp = (language: Language) => {
 Usage:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
-  lfi run [LFI-ID...] [--dry-run]
+  lfi run [LFI-ID|N|N-M...] [--dry-run]
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
@@ -313,7 +314,7 @@ const main = async (): Promise<number> => {
   }
   if (command === "run") {
     await requireConfig(language);
-    const selected = positional.slice(1);
+    const selected = parseTaskSelectors(positional.slice(1));
     if (has("--dry-run")) {
       const plan = await dryRun(cwd, selected);
       console.log(

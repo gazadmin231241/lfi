@@ -95,7 +95,7 @@ upstream, поэтому одинаково работают в LFI- и не-LFI
 ```text
 lfi init
 lfi doctor
-lfi run [LFI-ID...]
+lfi run [LFI-ID|N|N-M...]
 lfi run --dry-run
 lfi status [--all|--ready|--blocked|--completed]
 lfi logs

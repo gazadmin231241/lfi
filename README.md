@@ -94,7 +94,7 @@ and `Tier:` accepts `light`, `standard`, or `deep`. A missing tier runs as
 ```text
 lfi init
 lfi doctor
-lfi run [LFI-ID...]
+lfi run [LFI-ID|N|N-M...]
 lfi run --dry-run
 lfi status [--all|--ready|--blocked|--completed]
 lfi logs
