@@ -78,6 +78,33 @@ export const worktreeSetupComplete = (worktreePath: string): Promise<boolean> =>
 export const markWorktreeSetupComplete = (worktreePath: string): Promise<void> =>
   writeFile(worktreeSetupMarker(worktreePath), "");
 
+/**
+ * Runs `WORKTREE_SETUP_COMMAND` in a freshly created worktree and records the
+ * marker on success. A no-op when no setup command is configured. Shared by
+ * task and integration worktrees so both start from a prepared environment
+ * (installed dependencies included) rather than only the task ones.
+ */
+const runWorktreeSetup = async (options: {
+  path: string;
+  setupCommand: string;
+  gitDirectory: string;
+  isolationProvider: IsolationProvider;
+}): Promise<void> => {
+  if (!options.setupCommand) return;
+  const setup = await runProjectCommand({
+    command: options.setupCommand,
+    cwd: options.path,
+    gitDirectory: options.gitDirectory,
+    isolationProvider: options.isolationProvider,
+  });
+  if (setup.exitCode !== 0) {
+    throw new Error(
+      `Worktree setup failed:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
+    );
+  }
+  await markWorktreeSetupComplete(options.path);
+};
+
 export const ensureTaskWorktree = async (options: {
   repoRoot: string;
   worktreesRoot: string;
@@ -90,21 +117,13 @@ export const ensureTaskWorktree = async (options: {
   const key = options.taskKey;
   const path = join(options.worktreesRoot, key);
   const branch = `lfi/${key}`;
-  const runSetup = async () => {
-    if (!options.setupCommand) return;
-    const setup = await runProjectCommand({
-      command: options.setupCommand,
-      cwd: path,
+  const runSetup = () =>
+    runWorktreeSetup({
+      path,
+      setupCommand: options.setupCommand,
       gitDirectory: options.gitDirectory,
       isolationProvider: options.isolationProvider,
     });
-    if (setup.exitCode !== 0) {
-      throw new Error(
-        `Worktree setup failed:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
-      );
-    }
-    await markWorktreeSetupComplete(path);
-  };
   if (await exists(path)) {
     // A worktree without the marker was left behind by a failed setup (or the
     // setup command was added after the worktree was created): retry setup
@@ -146,6 +165,9 @@ export const createIntegrationWorktree = async (options: {
   worktreesRoot: string;
   baseRef: string;
   runId: string;
+  setupCommand: string;
+  gitDirectory: string;
+  isolationProvider: IsolationProvider;
 }): Promise<{ path: string; branch: string }> => {
   const path = join(options.worktreesRoot, `integration-${options.runId}`);
   const branch = `lfi/integration-${options.runId}`;
@@ -157,6 +179,15 @@ export const createIntegrationWorktree = async (options: {
     path,
     options.baseRef,
   ]);
+  // Merges commit here and validation runs here, so the integration worktree
+  // needs the same prepared environment as a task worktree: without setup its
+  // pre-commit hooks and project commands hit missing dependencies.
+  await runWorktreeSetup({
+    path,
+    setupCommand: options.setupCommand,
+    gitDirectory: options.gitDirectory,
+    isolationProvider: options.isolationProvider,
+  });
   return { path, branch };
 };
 

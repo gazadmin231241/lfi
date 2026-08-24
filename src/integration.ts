@@ -137,6 +137,9 @@ export const integrateAttempts = async (options: {
     worktreesRoot: options.worktreesRoot,
     baseRef: options.baseRef,
     runId: `${options.runId}-${options.log.iteration}`,
+    setupCommand: options.config.WORKTREE_SETUP_COMMAND,
+    gitDirectory: options.gitDirectory,
+    isolationProvider: options.config.ISOLATION_PROVIDER,
   });
   let preserveIntegration = false;
   try {
@@ -198,6 +201,9 @@ export const integrateAttempts = async (options: {
               worktreesRoot: options.worktreesRoot,
               baseRef: options.baseRef,
               runId: `${options.runId}-${options.log.iteration}-baseline`,
+              setupCommand: options.config.WORKTREE_SETUP_COMMAND,
+              gitDirectory: options.gitDirectory,
+              isolationProvider: options.config.ISOLATION_PROVIDER,
             });
             try {
               try {
