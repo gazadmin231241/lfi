@@ -1836,11 +1836,13 @@ export const runModelBindingPicker = async (
         input.setRawMode(false);
       }
       input.removeListener("keypress", onKeypress);
+      // `pause()` alone already lets the process exit once the menu is the only
+      // thing holding stdin. `unref()` would go further and detach the handle
+      // for good, so a later readline prompt (`lfi init` asks for log retention
+      // right after this menu) prints its question and then the event loop
+      // drains, killing the process mid-prompt.
       if (typeof input.pause === "function") {
         input.pause();
-      }
-      if (typeof input.unref === "function") {
-        input.unref();
       }
       output.write("\x1b[?25h"); // show cursor
       if (previousLineCount > 0) {

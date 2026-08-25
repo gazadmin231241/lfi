@@ -85,3 +85,23 @@ test("runArrowMenu resolves null when the user escapes", async () => {
 
   assert.equal(await promise, null);
 });
+
+test("runArrowMenu leaves stdin usable for the next prompt", async () => {
+  const input = new PassThrough() as unknown as NodeJS.ReadStream;
+  let unreffed = false;
+  Reflect.set(input, "unref", () => {
+    unreffed = true;
+    return input;
+  });
+  Reflect.set(input, "ref", () => input);
+  const output = { write: () => true } as unknown as NodeJS.WriteStream;
+
+  const promise = runArrowMenu({ title: "Что нужно сделать?", options, input, output });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  input.emit("keypress", "", { name: "return" });
+  await promise;
+
+  // Unreffing stdin detaches it from the event loop, so `lfi init`'s next
+  // readline question printed its prompt and the process exited immediately.
+  assert.equal(unreffed, false);
+});
