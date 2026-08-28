@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+
 import { localize, pluralizeRu, type Language } from "./i18n.js";
 
 const terminalLineLimit = 120;
@@ -9,13 +11,47 @@ const lineCount = (count: number, language: Language): string =>
     pluralizeRu(count, "строка", "строки", "строк"),
   )}`;
 
-// Terminal lines are trimmed by code point so a multi-byte character can never
-// be cut in half.
+// Trimming the tail of a line drops the very part that identifies a path — the
+// file name — so an overlong line keeps its head and its last path segment and
+// loses the middle instead. Lines are cut by code point, never mid-character.
 const truncate = (line: string): string => {
   const points = [...line];
   if (points.length <= terminalLineLimit) return line;
+  const tail = [...(finalPathToken(line)?.split("/").pop() ?? "")];
+  const head = terminalLineLimit - tail.length - 2;
+  if (tail.length > 0 && head > 0) {
+    return `${points.slice(0, head).join("")}…/${tail.join("")}`;
+  }
   return `${points.slice(0, terminalLineLimit - 1).join("")}…`;
 };
+
+// The trailing word of a line, when it reads as a file path: `Read src/a/b.ts`.
+// A URL is excluded — its host says far less than the head of the command that
+// fetches it — and so is a final segment long enough to crowd out that head.
+const finalPathToken = (line: string): string | undefined => {
+  const token = /(?:^|\s)(\S*\/\S*)$/u.exec(line)?.[1];
+  if (!token || token.includes("://")) return undefined;
+  const segment = token.split("/").pop() ?? "";
+  return segment.length > 0 && segment.length <= 40 ? token : undefined;
+};
+
+/**
+ * Paths inside the run's own worktree are printed relative to it, and anything
+ * else under the home directory keeps a `~`. The worktree prefix is the same on
+ * every line of a run, so it carries no information and only costs width.
+ */
+const shortenPaths = (line: string, root: string | undefined): string => {
+  const withoutRoot = root
+    ? line.split(withTrailingSlash(root)).join("").split(root).join(".")
+    : line;
+  const home = homedir();
+  return home && home !== "/"
+    ? withoutRoot.split(withTrailingSlash(home)).join("~/")
+    : withoutRoot;
+};
+
+const withTrailingSlash = (path: string): string =>
+  path.endsWith("/") ? path : `${path}/`;
 
 const unquote = (path: string): string =>
   /^(['"]).*\1$/u.test(path) ? path.slice(1, -1) : path;
@@ -84,13 +120,16 @@ const topLevelSegments = (command: string): readonly string[] => {
 };
 
 /**
- * Shortens a tool invocation for the terminal: file writes become their path,
- * chains keep their first command, and everything is capped to one line.
+ * Shortens a tool invocation for the terminal: paths shed the worktree they
+ * live in, file writes become their path, chains keep their first command, and
+ * everything is capped to one line.
  */
 export const compactCommandLine = (
-  command: string,
+  rawCommand: string,
   language: Language,
+  root?: string,
 ): string => {
+  const command = shortenPaths(rawCommand, root);
   const heredoc = compactHeredoc(command, language);
   if (heredoc) return truncate(heredoc);
   const lines = command.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -98,8 +137,16 @@ export const compactCommandLine = (
     return truncate(`${lines[0]} (${lineCount(lines.length - 1, language)})`);
   }
   const segments = topLevelSegments(lines[0] ?? command);
-  if (segments.length > 1) {
-    return truncate(`${segments[0]} (+${segments.length - 1})`);
+  const meaningful = dropLeadingDirectoryChanges(segments);
+  if (meaningful.length > 1) {
+    return truncate(`${meaningful[0]} (+${meaningful.length - 1})`);
   }
-  return truncate(command.trim());
+  return truncate(meaningful[0] ?? command.trim());
+};
+
+/** Agents prefix every shell call with `cd <worktree> &&`; that is noise, not the command. */
+const dropLeadingDirectoryChanges = (segments: readonly string[]): readonly string[] => {
+  let index = 0;
+  while (index < segments.length - 1 && /^cd(\s|$)/.test(segments[index] ?? "")) index += 1;
+  return segments.slice(index);
 };

@@ -247,11 +247,20 @@ export const validateIntegration = async (options: {
       throw new Error(
         localize(
           options.language,
-          `Integration setup failed:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
-          `Подготовка общего worktree завершилась с ошибкой:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
+          `Integration setup failed (exit=${setup.exitCode}): $ ${options.config.WORKTREE_SETUP_COMMAND}\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
+          `Подготовка общего worktree завершилась с ошибкой (exit=${setup.exitCode}): $ ${options.config.WORKTREE_SETUP_COMMAND}\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
         ),
       );
     }
+  }
+  // A project can be configured before it has anything to check: the plan
+  // exists, the code does not. An empty `VALIDATE_COMMAND` then means "no gate",
+  // not "misconfigured", so the integration is assembled and delivered unchecked.
+  if (!options.config.VALIDATE_COMMAND) {
+    await appendRunLog(options.log, "integration", [
+      `phase=${options.phase}; validation=skipped (VALIDATE_COMMAND is empty)`,
+    ]);
+    return;
   }
   let validationRun = 0;
   const runValidation = async (context: ValidationRunContext) => {

@@ -6,6 +6,7 @@ import { mapConcurrent } from "./concurrency.js";
 import {
   agentModelKey,
   loadConfig,
+  logFileByteLimit,
   resolveWorkerModel,
 } from "./config.js";
 import {
@@ -25,7 +26,7 @@ import {
   loadPromptTemplates,
   validatePromptTemplates,
 } from "./prompts.js";
-import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
+import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printValidationDisabled, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
 import { saveRunSummary } from "./run-history.js";
 import { createRunMetrics } from "./run-metrics.js";
 import { listWork } from "./run-source.js";
@@ -57,15 +58,6 @@ export const runLfi = async (
 ): Promise<number> => {
   const lfiRoot = join(cwd, ".lfi");
   const config = await loadConfig(join(lfiRoot, "config.env"));
-  if (!config.VALIDATE_COMMAND) {
-    throw new Error(
-      localize(
-        language,
-        "VALIDATE_COMMAND is empty. Set it in .lfi/config.env before `lfi run`.",
-        "VALIDATE_COMMAND пуст. Укажите команду в .lfi/config.env перед `lfi run`.",
-      ),
-    );
-  }
   const promptTemplates = await loadPromptTemplates(lfiRoot, language);
   validatePromptTemplates(
     promptTemplates,
@@ -145,8 +137,10 @@ export const runLfi = async (
   const branch = config.BASE_BRANCH;
   const baseRef = branch;
   const gitDirectory = await gitCommonDirectory(cwd);
+  const maxLogFileBytes = logFileByteLimit(config);
   await pruneExpiredRunLogs(logsRoot, {
     retentionDays: config.LOG_RETENTION_DAYS,
+    maxFileBytes: maxLogFileBytes,
     activeRunName: runId,
   });
   const output = await createRunOutput(logsRoot, startedAt);
@@ -166,6 +160,7 @@ export const runLfi = async (
       ),
     );
   }
+  if (!config.VALIDATE_COMMAND) printValidationDisabled(output, language);
   for (const message of startupErrors) output.error(message);
   const stopIfProviderLimitReached = (): boolean => {
     if (!providerLimitStop) return false;
@@ -223,6 +218,7 @@ export const runLfi = async (
         directory: logsRoot,
         startedAt,
         iteration: stage,
+        maxFileBytes: maxLogFileBytes,
         output,
         onAgentOutput: () => {
           if (headerClosed) return;
@@ -331,14 +327,21 @@ export const runLfi = async (
           language,
           promptTemplates,
           metrics,
-          onValidationStarted: () => printValidationStarted(output, language),
+          onValidationStarted: () => {
+            if (config.VALIDATE_COMMAND) printValidationStarted(output, language);
+          },
           beforeDelivery: (integrationPath) =>
             recordLocalCompletion(integrationPath, accepted),
           beforeHostUpdate: async () => {
             await loadReconciledLocalTracker(join(cwd, ".scratch"), new Set());
           },
         });
-        printIntegrationCompleted(output, language, branch);
+        printIntegrationCompleted(
+          output,
+          language,
+          branch,
+          Boolean(config.VALIDATE_COMMAND),
+        );
         if (integration.push === "deferred") {
           printPushNote(output, integration.pushNote ?? "");
         }

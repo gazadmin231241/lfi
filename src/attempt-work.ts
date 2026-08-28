@@ -474,7 +474,7 @@ export const attemptWork = async (options: {
           });
           if (setup.exitCode !== 0) {
             throw new Error(
-              `Worktree setup failed:\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
+              `Worktree setup failed (exit=${setup.exitCode}): $ ${options.config.WORKTREE_SETUP_COMMAND}\n${redactSensitiveText(setup.stderr || setup.stdout)}`,
             );
           }
           await markWorktreeSetupComplete(worktree.path);
@@ -583,6 +583,8 @@ export const attemptWork = async (options: {
             options.task,
             target.agent,
             options.language,
+            undefined,
+            { worktreePath: worktree.path, repoRoot: options.cwd },
           ),
           model: target.model,
           reasoning: target.reasoning,

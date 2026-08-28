@@ -790,6 +790,7 @@ export const runAgent = async (options: {
             compactCommandLine(
               redactSensitiveText(summary.terminalCommand),
               options.language,
+              options.cwd,
             )
           }`;
         const message = `[${options.prefix}] ${terminalText}`;

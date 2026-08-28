@@ -18,7 +18,7 @@ import {
 import { initializeProject } from "../src/init.js";
 import { runDoctor } from "../src/doctor.js";
 import { configureTrackerContract } from "../src/local-setup.js";
-import { pruneExpiredRunLogs } from "../src/logs.js";
+import { appendRunLog, pruneExpiredRunLogs } from "../src/logs.js";
 import { runCommand } from "../src/process.js";
 import {
   defaultMergePrompt,
@@ -92,6 +92,7 @@ test("serialized configuration follows reading order and describes every key", (
   assert.ok(english.indexOf("MAX_REMEDIATION_ROUNDS=") < english.indexOf("VALIDATION_RETRY_COUNT="));
   assert.ok(english.indexOf("VALIDATION_RETRY_COUNT=") < english.indexOf("VALIDATION_REPAIR_ATTEMPTS="));
   assert.ok(english.indexOf("VALIDATION_REPAIR_ATTEMPTS=") < english.indexOf("LOG_RETENTION_DAYS="));
+  assert.ok(english.indexOf("LOG_RETENTION_DAYS=") < english.indexOf("LOG_MAX_FILE_MB="));
   assert.equal(
     assignmentLines(english).every((line) => /=.* # \S/u.test(line)),
     true,
@@ -571,6 +572,120 @@ new message
     now: new Date("2026-08-10T12:00:00.000Z"),
   });
   await assert.rejects(stat(failures));
+});
+
+test("a log over its byte budget drops whole oldest runs and keeps the newest", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-log-size-"));
+  const log = {
+    directory: root,
+    startedAt: "2026-07-30T10:00:00.000Z",
+    iteration: 1,
+    maxFileBytes: 2048,
+  };
+  const path = await appendRunLog(log, "integration", ["a".repeat(1500)]);
+  await appendRunLog({ ...log, iteration: 2 }, "integration", ["b".repeat(1500)]);
+
+  const retained = await readFile(path, "utf8");
+  assert.doesNotMatch(retained, /a{1500}/u);
+  assert.match(retained, /b{1500}/u);
+  assert.equal(
+    retained.split("--- Run started: ").length - 1,
+    1,
+  );
+});
+
+test("a newest run larger than the budget survives whole", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-log-single-"));
+  const path = await appendRunLog(
+    {
+      directory: root,
+      startedAt: "2026-07-30T10:00:00.000Z",
+      iteration: 1,
+      maxFileBytes: 128,
+    },
+    "integration",
+    ["c".repeat(4000)],
+  );
+
+  assert.match(await readFile(path, "utf8"), /c{4000}/u);
+});
+
+test("log pruning trims oversized logs and expires review artifacts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-log-artifacts-"));
+  const taskLog = join(root, "integration.log");
+  await writeFile(
+    taskLog,
+    [
+      "",
+      "--- Run started: 2026-07-29T10:00:00.000Z; iteration: 1 ---",
+      "x".repeat(1500),
+      "",
+      "--- Run started: 2026-07-29T11:00:00.000Z; iteration: 2 ---",
+      "y".repeat(1500),
+      "",
+    ].join("\n"),
+  );
+  const oldFindings = join(root, "lfi-2-review-findings.json");
+  const oldVerdicts = join(root, "lfi-2-verification-verdicts.json");
+  const newFindings = join(root, "lfi-3-review-findings.json");
+  const unrelated = join(root, "notes.json");
+  await writeFile(oldFindings, "[]");
+  await writeFile(oldVerdicts, "[]");
+  await writeFile(newFindings, "[]");
+  await writeFile(unrelated, "{}");
+  const old = new Date("2026-07-20T10:00:00.000Z");
+  await utimes(oldFindings, old, old);
+  await utimes(oldVerdicts, old, old);
+  await utimes(unrelated, old, old);
+
+  const removed = await pruneExpiredRunLogs(root, {
+    retentionDays: 3,
+    maxFileBytes: 2048,
+    now: new Date("2026-07-30T12:00:00.000Z"),
+  });
+
+  const retained = await readFile(taskLog, "utf8");
+  assert.doesNotMatch(retained, /x{1500}/u);
+  assert.match(retained, /y{1500}/u);
+  assert.deepEqual(removed, [
+    "lfi-2-review-findings.json",
+    "lfi-2-verification-verdicts.json",
+  ]);
+  assert.equal(await readFile(newFindings, "utf8"), "[]");
+  assert.equal(await readFile(unrelated, "utf8"), "{}");
+});
+
+test("a size ceiling still applies when retention keeps runs forever", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-log-forever-"));
+  const taskLog = join(root, "integration.log");
+  await writeFile(
+    taskLog,
+    [
+      "",
+      "--- Run started: 2020-01-01T10:00:00.000Z; iteration: 1 ---",
+      "x".repeat(1500),
+      "",
+      "--- Run started: 2026-07-29T11:00:00.000Z; iteration: 2 ---",
+      "y".repeat(1500),
+      "",
+    ].join("\n"),
+  );
+  const findings = join(root, "lfi-2-review-findings.json");
+  await writeFile(findings, "[]");
+  const old = new Date("2020-01-01T10:00:00.000Z");
+  await utimes(findings, old, old);
+
+  const removed = await pruneExpiredRunLogs(root, {
+    retentionDays: 0,
+    maxFileBytes: 2048,
+    now: new Date("2026-07-30T12:00:00.000Z"),
+  });
+
+  const retained = await readFile(taskLog, "utf8");
+  assert.doesNotMatch(retained, /x{1500}/u);
+  assert.match(retained, /y{1500}/u);
+  assert.deepEqual(removed, []);
+  assert.equal(await readFile(findings, "utf8"), "[]");
 });
 
 test("init creates an ignored, runnable project configuration from detected defaults", async () => {

@@ -237,8 +237,9 @@ The following settings are in `.lfi/config.env`:
 - `VALIDATE_COMMAND` defaults to empty. An empty command disables the validation
   phase; otherwise its command is run at the existing validation gates. This
   switch is independent of `REVIEW_ENABLED`: disabling review does not disable
-  validation. A normal `lfi run` requires a validation command before agents
-  start.
+  validation. `lfi run` no longer refuses to start without it: a project that has
+  only just been planned has nothing to check yet, so the run prints a notice
+  that changes are merged unvalidated and proceeds.
 - `TASK_VALIDATE_COMMAND` defaults to empty, and an empty value runs
   `VALIDATE_COMMAND` at the per-task gate, so an existing configuration keeps
   working unchanged. When set, it replaces `VALIDATE_COMMAND` for the per-task
@@ -409,6 +410,12 @@ artifact.
 latest task section and points to the full history. Log
 sections and legacy timestamp directories expire according to
 `LOG_RETENTION_DAYS` (three days by default); `0` retains them indefinitely.
+The same age applies to review findings and verification verdicts filed
+beside the logs. Age alone does not bound a busy log, so `LOG_MAX_FILE_MB`
+(five by default, `0` for no ceiling) caps each log file: once a file passes
+the ceiling its oldest whole runs are dropped, so the runs that remain stay
+readable end to end. `run.log` is capped at the start of each run rather than
+during one.
 
 ## Development
 

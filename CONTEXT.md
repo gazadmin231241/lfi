@@ -36,6 +36,14 @@ or cancelled. Derived from the tasks, never declared; visible in the feature
 directory's name and lost again the moment an open task appears.
 _Avoid_: archived, closed spec, finished spec
 
+**Tracker archive**:
+The one directory at the root of the tracker that closed documents move into
+once nothing has touched them for longer than the configured window. Documents
+there keep their names and their history and stay under version control; they
+are simply no longer part of the tracker LFI reads. A place, never a status: a
+feature does not become archived, its documents merely come to rest elsewhere.
+_Avoid_: trash, old, backup, done folder
+
 **Execution tier**:
 The judgment a task demands and the cost of getting it wrong, expressed as
 `light`, `standard`, or `deep`. It is a property of the work, deliberately

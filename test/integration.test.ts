@@ -749,3 +749,79 @@ test("an unreachable origin defers publication without failing delivery", async 
   });
   assert.equal(localHead.stdout.trim(), "chore(lfi): complete LFI-1");
 });
+
+// A project can be planned before it has anything to check. An empty
+// VALIDATE_COMMAND then means "no gate", so integration assembles and delivers
+// the work instead of refusing the run.
+test("an empty validation command delivers the integration unvalidated", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-no-validation-"));
+  const worktreesRoot = join(root, ".lfi", "worktrees");
+  const logs = join(root, ".lfi", "logs");
+  await mkdir(worktreesRoot, { recursive: true });
+  await mkdir(logs, { recursive: true });
+  const git = async (...args: string[]) => {
+    const result = await runCommand("git", args, { cwd: root });
+    assert.equal(result.exitCode, 0, result.stderr);
+  };
+  await git("init", "-b", "main");
+  await git("config", "user.name", "LFI Test");
+  await git("config", "user.email", "lfi@example.test");
+  await writeFile(join(root, "base.txt"), "base\n");
+  await git("add", ".");
+  await git("commit", "-m", "test: initialize repository");
+  await git("switch", "-c", "lfi/lfi-1");
+  await writeFile(join(root, "worker.txt"), "worker\n");
+  await git("add", "worker.txt");
+  await git("commit", "-m", "feat: worker result");
+  await git("switch", "main");
+
+  const result = await integrateAttempts({
+    cwd: root,
+    worktreesRoot,
+    baseRef: "main",
+    baseBranch: "main",
+    runId: "no-validation",
+    log: { directory: logs, startedAt: new Date().toISOString(), iteration: 1 },
+    attempts: [
+      {
+        task: {
+          id: "LFI-1",
+          number: 1,
+          title: "Deliver worker result",
+          sourcePath: join(root, "task.md"),
+          body: "Deliver the result.",
+        },
+        accepted: true,
+        summary: "implemented",
+        worktreePath: root,
+        branch: "lfi/lfi-1",
+      },
+    ],
+    config: { ...DEFAULT_CONFIG, VALIDATE_COMMAND: "" },
+    gitDirectory: join(root, ".git"),
+    language: "en",
+    beforeDelivery: async (integrationPath) => {
+      await mkdir(join(integrationPath, ".scratch"), { recursive: true });
+      await writeFile(
+        join(integrationPath, ".scratch", "[DONE] LFI-1 — task.md"),
+        "Type: task\nBlocked by: None\nTier: light\n\nDone.\n",
+      );
+      const add = await runCommand("git", ["add", ".scratch"], {
+        cwd: integrationPath,
+      });
+      assert.equal(add.exitCode, 0, add.stderr);
+      const commit = await runCommand(
+        "git",
+        ["commit", "-m", "chore(lfi): complete LFI-1"],
+        { cwd: integrationPath },
+      );
+      assert.equal(commit.exitCode, 0, commit.stderr);
+    },
+  });
+
+  assert.equal(result.delivered, true);
+  const head = await runCommand("git", ["log", "-1", "--format=%s"], {
+    cwd: root,
+  });
+  assert.equal(head.stdout.trim(), "chore(lfi): complete LFI-1");
+});

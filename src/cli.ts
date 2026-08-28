@@ -2,7 +2,12 @@
 import { access, readFile, readdir, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
 
-import { DEFAULT_CONFIG, isReasoningEffort, loadConfig } from "./config.js";
+import {
+  DEFAULT_CONFIG,
+  isReasoningEffort,
+  loadConfig,
+  logFileByteLimit,
+} from "./config.js";
 import { dshProfileName } from "./agent-provider.js";
 import { runDoctor } from "./doctor.js";
 import {
@@ -181,6 +186,7 @@ const pruneLogs = async (all: boolean, language: Language): Promise<void> => {
   }
   const removed = await pruneExpiredRunLogs(logsRoot, {
     retentionDays: config.LOG_RETENTION_DAYS,
+    maxFileBytes: logFileByteLimit(config),
   });
   console.log(
     localize(

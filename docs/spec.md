@@ -68,8 +68,12 @@ implementation of local Markdown tasks with pluggable coding agents.
 - `.lfi/logs/run.log` mirrors LFI's terminal output in real time. Flat,
   task-oriented logs stream readable worker details for both successful and
   failed attempts, with timestamped iteration sections.
-- Log sections and legacy run directories expire by age (three days by
+- Log sections, legacy run directories, and the review findings and
+  verification verdicts filed beside them expire by age (three days by
   default); active logs are preserved.
+- Each log file also has a byte ceiling (five megabytes by default). A file
+  over it loses its oldest whole runs, never part of one, and the newest run
+  is kept even when it alone exceeds the ceiling.
 - The pinned `lfi skills` bundle installs eight Matt Pocock skills verbatim,
   including their `agents/openai.yaml`; LFI does not modify upstream skill
   instructions.

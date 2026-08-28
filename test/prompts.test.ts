@@ -627,3 +627,21 @@ test("custom phase substance receives scoped placeholders while runner protocols
     assert.match(prompt, /<\/lfi:completion>/u);
   }
 });
+
+test("worker prompt names the writable worktree and the read-only main checkout when the workspace is known", () => {
+  const workspace = {
+    worktreePath: "/repo/.lfi/worktrees/lfi-3",
+    repoRoot: "/repo",
+  };
+  const en = renderWorkerPrompt("Start {{TASK_ID}}.", task, "codex", "en", undefined, workspace);
+  assert.match(en, /worktree `\/repo\/\.lfi\/worktrees\/lfi-3`; it is the only writable location/u);
+  assert.match(en, /main checkout `\/repo` is read-only/u);
+  assert.match(en, /EROFS error means the path is outside the worktree/u);
+
+  const ru = renderWorkerPrompt("Начни {{TASK_ID}}.", task, "codex", "ru", undefined, workspace);
+  assert.match(ru, /worktree `\/repo\/\.lfi\/worktrees\/lfi-3`; это единственное место, куда разрешена запись/u);
+  assert.match(ru, /checkout `\/repo` доступен только для чтения/u);
+
+  const without = renderWorkerPrompt("Start {{TASK_ID}}.", task, "codex", "en");
+  assert.doesNotMatch(without, /only writable location/u);
+});

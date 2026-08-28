@@ -45,6 +45,7 @@ export interface LfiConfig {
   MAX_PARALLEL: number;
   MAX_STAGES: number;
   LOG_RETENTION_DAYS: number;
+  LOG_MAX_FILE_MB: number;
   IDLE_TIMEOUT_MINUTES: number;
   BASE_BRANCH: string;
   VALIDATE_COMMAND: string;
@@ -74,6 +75,7 @@ export const DEFAULT_CONFIG: LfiConfig = {
   MAX_PARALLEL: 3,
   MAX_STAGES: 10,
   LOG_RETENTION_DAYS: 3,
+  LOG_MAX_FILE_MB: 5,
   IDLE_TIMEOUT_MINUTES: 15,
   BASE_BRANCH: "main",
   VALIDATE_COMMAND: "",
@@ -82,6 +84,14 @@ export const DEFAULT_CONFIG: LfiConfig = {
   ISOLATION_PROVIDER: "local",
   EXCLUDED_TOOLS: [],
 };
+
+/**
+ * The byte budget one log file may reach. Configured in megabytes because that
+ * is the unit a person reasons about; every caller wants bytes, so the
+ * conversion lives here rather than at each call site. Zero keeps every run.
+ */
+export const logFileByteLimit = (config: LfiConfig): number =>
+  config.LOG_MAX_FILE_MB * 1024 * 1024;
 
 /** Reads a comma-separated tool denylist, dropping blanks and duplicates. */
 export const parseExcludedTools = (value: string): readonly string[] => [
@@ -97,7 +107,7 @@ const configComments = {
     isolation: "Isolation",
     descriptions: {
       BASE_BRANCH: "branch where results land",
-      VALIDATE_COMMAND: "verifies code before merging",
+      VALIDATE_COMMAND: "verifies code before merging; empty skips validation",
       TASK_VALIDATE_COMMAND:
         "per-task gate; empty falls back to VALIDATE_COMMAND; {{BASE_REF}} and {{HEAD}} are substituted",
       WORKTREE_SETUP_COMMAND: "prepares each worktree",
@@ -117,6 +127,7 @@ const configComments = {
       MAX_PARALLEL: "tasks that may run at once",
       MAX_STAGES: "maximum stages per run",
       LOG_RETENTION_DAYS: "days to keep logs",
+      LOG_MAX_FILE_MB: "megabytes a single log file may reach before its oldest runs are dropped; zero keeps every run",
       IDLE_TIMEOUT_MINUTES: "silent minutes before an agent is treated as stuck",
       EXCLUDED_TOOLS: "comma-separated tools withheld from agents; honoured by pi, claude and dsh only",
       ISOLATION_PROVIDER: "local sandboxes execution; none requires a disposable environment",
@@ -130,7 +141,7 @@ const configComments = {
     isolation: "Изоляция",
     descriptions: {
       BASE_BRANCH: "ветка, в которую попадают результаты",
-      VALIDATE_COMMAND: "проверяет код перед слиянием",
+      VALIDATE_COMMAND: "проверяет код перед слиянием; пустое значение отключает проверку",
       TASK_VALIDATE_COMMAND:
         "проверка после задачи; пустое значение берёт VALIDATE_COMMAND; подставляются {{BASE_REF}} и {{HEAD}}",
       WORKTREE_SETUP_COMMAND: "подготавливает каждое рабочее дерево",
@@ -150,6 +161,7 @@ const configComments = {
       MAX_PARALLEL: "число одновременно выполняемых задач",
       MAX_STAGES: "максимум этапов за запуск",
       LOG_RETENTION_DAYS: "число дней хранения журналов",
+      LOG_MAX_FILE_MB: "мегабайты, до которых растёт один файл журнала, прежде чем самые старые запуски отбрасываются; ноль хранит все запуски",
       IDLE_TIMEOUT_MINUTES: "минуты молчания до признания агента зависшим",
       EXCLUDED_TOOLS: "инструменты через запятую, недоступные агентам; учитывают только pi, claude и dsh",
       ISOLATION_PROVIDER: "local изолирует выполнение; none требует одноразовой среды",
@@ -206,6 +218,7 @@ export const serializeEnvConfig = (
       "VALIDATION_RETRY_COUNT",
       "VALIDATION_REPAIR_ATTEMPTS",
       "LOG_RETENTION_DAYS",
+      "LOG_MAX_FILE_MB",
       "IDLE_TIMEOUT_MINUTES",
       "EXCLUDED_TOOLS",
     ]),
@@ -312,6 +325,7 @@ export const parseEnvConfig = (source: string): LfiConfig => {
       case "VALIDATION_RETRY_COUNT":
       case "VALIDATION_REPAIR_ATTEMPTS":
       case "LOG_RETENTION_DAYS":
+      case "LOG_MAX_FILE_MB":
       case "IDLE_TIMEOUT_MINUTES":
         result[key] = Number(value);
         break;
@@ -527,6 +541,11 @@ export const validateConfig = (config: LfiConfig): LfiConfig => {
   ) {
     throw new Error(
       "LOG_RETENTION_DAYS must be zero or greater / должен быть не меньше нуля.",
+    );
+  }
+  if (!Number.isFinite(config.LOG_MAX_FILE_MB) || config.LOG_MAX_FILE_MB < 0) {
+    throw new Error(
+      "LOG_MAX_FILE_MB must be zero or greater / должен быть не меньше нуля.",
     );
   }
   if (

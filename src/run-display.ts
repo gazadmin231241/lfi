@@ -165,16 +165,39 @@ export const printValidationStarted = (
   );
 };
 
-export const printIntegrationCompleted = (
+/**
+ * A run without `VALIDATE_COMMAND` is legitimate: a project that has only just
+ * been planned has nothing to run yet. The run says so once at the start so a
+ * merge into the base branch is never mistaken for a validated one.
+ */
+export const printValidationDisabled = (
   output: RunOutput,
   language: Language,
-  branch: string,
 ): void => {
   output.log(
     `    ${localize(
       language,
+      "VALIDATE_COMMAND is empty: changes are merged without validation. Set it in .lfi/config.env once the project has a check to run.",
+      "VALIDATE_COMMAND пуст: изменения сливаются без проверки. Укажите её в .lfi/config.env, когда в проекте появится что проверять.",
+    )}`,
+  );
+};
+
+export const printIntegrationCompleted = (
+  output: RunOutput,
+  language: Language,
+  branch: string,
+  validated = true,
+): void => {
+  output.log(
+    `    ${validated ? localize(
+      language,
       "Combined validation passed",
       "Проверка объединённых изменений пройдена",
+    ) : localize(
+      language,
+      "Combined changes assembled (validation disabled)",
+      "Объединённые изменения собраны (проверка отключена)",
     )}\n    ${localize(
       language,
       `Changes merged into ${branch}`,

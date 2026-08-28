@@ -481,15 +481,28 @@ export const assertNoDirectInstalledSkillReference = (
   }
 };
 
+/**
+ * Absolute paths the worker needs to keep straight. Under local isolation the
+ * main checkout is mounted read-only and only the task worktree is writable;
+ * an agent that `cd`s into the main checkout sees EROFS and tends to conclude
+ * that the whole filesystem went read-only instead of noticing the wrong
+ * path. Spelling both paths out in the constraints removes the guesswork.
+ */
+export interface WorkerWorkspace {
+  worktreePath: string;
+  repoRoot: string;
+}
+
 export const renderWorkerPrompt = (
   template: string,
   task: WorkItem,
   agent: AgentProvider,
   language: Language = "en",
   skillRoot?: string,
+  workspace?: WorkerWorkspace,
 ): string => {
   const identifier = task.id;
-  const constraints = workerConstraints(identifier, agent, language);
+  const constraints = workerConstraints(identifier, agent, language, workspace);
   const taskHeading = language === "ru" ? "Задача" : "Task";
   const constraintsHeading =
     language === "ru" ? "Ограничения LFI" : "LFI constraints";
@@ -711,15 +724,25 @@ const workerConstraintCopy: readonly LocalizedConstraint[] = [
   },
 ];
 
+const workspaceConstraint = (
+  workspace: WorkerWorkspace,
+  language: Language,
+): string =>
+  language === "ru"
+    ? `Рабочий каталог задачи — worktree \`${workspace.worktreePath}\`; это единственное место, куда разрешена запись. Основной checkout \`${workspace.repoRoot}\` доступен только для чтения и не твой: не делай в него \`cd\` и не редактируй пути под ним. Ошибка EROFS означает, что путь указан вне worktree, а не что файловая система сломалась.`
+    : `The task working directory is the worktree \`${workspace.worktreePath}\`; it is the only writable location. The main checkout \`${workspace.repoRoot}\` is read-only and off-limits: never \`cd\` into it or edit paths under it. An EROFS error means the path is outside the worktree, not that the filesystem broke.`;
+
 const workerConstraints = (
   identifier: string,
   agent: AgentProvider,
   language: Language,
+  workspace?: WorkerWorkspace,
 ): string =>
   [
     language === "ru"
       ? `Работай только над ${identifier}.`
       : `Work only on ${identifier}.`,
+    ...(workspace ? [workspaceConstraint(workspace, language)] : []),
     ...workerConstraintCopy.map((copy) => expandSkillPlaceholders(agent, copy[language])),
   ]
     .map((constraint) => `- ${constraint}`)

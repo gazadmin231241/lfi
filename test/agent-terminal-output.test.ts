@@ -57,10 +57,33 @@ test("compactCommandLine reports appending heredocs as append", () => {
   assert.equal(compactCommandLine(teeWrite, "en"), "write notes.md (+1 line)");
 });
 
+test("compactCommandLine prints paths relative to the run's worktree", () => {
+  const root = "/home/u/projects/app/.lfi/worktrees/lfi-151";
+  assert.equal(
+    compactCommandLine(`Write ${root}/services/api/src/index.ts`, "en", root),
+    "Write services/api/src/index.ts",
+  );
+  assert.equal(compactCommandLine(`Read ${root}`, "en", root), "Read .");
+});
+
+test("compactCommandLine keeps the file name of a path it has to shorten", () => {
+  const deep = `Write ${"a/very-long-directory-name/".repeat(8)}content-translation.ts`;
+  const shortened = compactCommandLine(deep, "en");
+  assert.equal(shortened.length <= 120, true);
+  assert.equal(shortened.startsWith("Write a/very-long-directory-name/"), true);
+  assert.equal(shortened.endsWith("…/content-translation.ts"), true);
+});
+
 test("compactCommandLine keeps the first command of a chain and counts the rest", () => {
   assert.equal(compactCommandLine("a && b && c", "en"), "a (+2)");
   assert.equal(compactCommandLine("pnpm lint; pnpm test", "ru"), "pnpm lint (+1)");
   assert.equal(compactCommandLine("build || echo failed", "en"), "build (+1)");
+});
+
+test("compactCommandLine skips the leading cd that agents prepend to every call", () => {
+  assert.equal(compactCommandLine('cd "/w/lfi-1" && pnpm test', "en"), "pnpm test");
+  assert.equal(compactCommandLine('cd /w && cd sub && ls && wc -l', "en"), "ls (+1)");
+  assert.equal(compactCommandLine('cd /w', "en"), "cd /w");
 });
 
 test("compactCommandLine ignores separators inside quotes", () => {
