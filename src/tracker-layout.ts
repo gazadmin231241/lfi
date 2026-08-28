@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
@@ -62,26 +63,53 @@ export const featureDirectoryName = (
   return `[DONE ${first === last ? first : `${first}-${last}`}] ${slug}`;
 };
 
+/**
+ * The archive lives at the tracker root and holds documents LFI has retired.
+ * It is a place, not a status: the walk skips it so status, task selection,
+ * compaction and placement validation all see live work only. The name is
+ * recognised at the root alone, so a directory called `archive` inside a
+ * feature stays ordinary feature content.
+ */
+export const TRACKER_ARCHIVE_DIRECTORY = "archive";
+
+const markdownFilesIn = (
+  directory: string,
+  entries: readonly Dirent[],
+): string[] =>
+  entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+    .map((entry) => join(directory, entry.name));
+
+const readEntries = (directory: string): Promise<Dirent[]> =>
+  readdir(directory, { withFileTypes: true }).catch(() => []);
+
+const nestedMarkdownFiles = async (directory: string): Promise<string[]> => {
+  const entries = await readEntries(directory);
+  const nested = await Promise.all(
+    entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => nestedMarkdownFiles(join(directory, entry.name))),
+  );
+  return [...markdownFilesIn(directory, entries), ...nested.flat()];
+};
+
 export const trackerMarkdownFiles = async (
   directory: string,
   recursive = false,
 ): Promise<string[]> => {
-  const entries = await readdir(directory, { withFileTypes: true }).catch(
-    () => [],
-  );
+  const entries = await readEntries(directory);
   const nested = recursive
     ? await Promise.all(
         entries
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => trackerMarkdownFiles(join(directory, entry.name), true)),
+          .filter(
+            (entry) =>
+              entry.isDirectory() &&
+              entry.name !== TRACKER_ARCHIVE_DIRECTORY,
+          )
+          .map((entry) => nestedMarkdownFiles(join(directory, entry.name))),
       )
     : [];
-  return [
-    ...entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
-      .map((entry) => join(directory, entry.name)),
-    ...nested.flat(),
-  ].sort();
+  return [...markdownFilesIn(directory, entries), ...nested.flat()].sort();
 };
 
 const pathParts = (root: string, path: string): string[] =>

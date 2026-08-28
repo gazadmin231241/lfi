@@ -390,3 +390,42 @@ test("a colliding feature directory is refused before anything moves", async () 
     "task-board",
   ]);
 });
+
+test("the tracker walk skips the archive at its root but not inside a feature", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-tracker-archive-"));
+  const scratch = join(root, ".scratch");
+  const archivedFeature = join(scratch, "archive", "[DONE 8-9] old-feature", "issues");
+  await mkdir(archivedFeature, { recursive: true });
+  await writeFile(
+    join(scratch, "archive", "[DONE] LFI-7 — standalone.md"),
+    "Type: task\nBlocked by: None\n\nArchived task.\n",
+  );
+  await writeFile(
+    join(archivedFeature, "..", "[SPEC] LFI-8 — old-feature.md"),
+    "Type: spec\nBlocked by: None\n\nArchived feature.\n",
+  );
+  await writeFile(
+    join(archivedFeature, "[DONE] LFI-9 — old-task.md"),
+    "Type: task\nBlocked by: None\n\nArchived task.\n",
+  );
+  const feature = join(scratch, "feature");
+  await mkdir(join(feature, "issues"), { recursive: true });
+  await writeFile(
+    join(feature, "[SPEC] LFI-1 — feature.md"),
+    "Type: spec\nBlocked by: None\n\nFeature.\n",
+  );
+  await writeFile(
+    join(feature, "issues", "[READY] LFI-2 — task.md"),
+    "Type: task\nBlocked by: None\n\nTask.\n",
+  );
+
+  const tracker = await loadLocalTracker(scratch);
+  assert.deepEqual(tracker.documents.map((item) => item.id).sort(), ["LFI-1", "LFI-2"]);
+
+  await mkdir(join(feature, "archive"), { recursive: true });
+  await writeFile(
+    join(feature, "archive", "[READY] LFI-3 — nested.md"),
+    "Type: task\nBlocked by: None\n\nNested task.\n",
+  );
+  await assert.rejects(loadLocalTracker(scratch), /invalid tracker document placement/u);
+});
