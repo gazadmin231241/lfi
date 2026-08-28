@@ -129,7 +129,12 @@ the directory's completion mark: once a feature has tasks and all of them are
 \`[DONE]\` or \`[CANCELLED]\`, the directory becomes
 \`[DONE <first>-<last>] <feature-slug>\`, where the numbers span the identifiers
 the directory holds and collapse to a single number when it holds only one. The
-mark disappears again as soon as open work returns to the feature. Completed documents stay in place; there is no archive.
+mark disappears again as soon as open work returns to the feature. Completed
+documents may leave the tracker: when \`TRACKER_ARCHIVE_DAYS\` is set, LFI moves
+closed standalone documents and completed feature directories that nothing has
+touched for that many days into \`.scratch/archive/\`, keeping their names. Never
+create documents there and never look there for current work; the archive is
+where closed work comes to rest, not part of the tracker.
 
 Every tracker document uses the filename
 \`[STATUS] LFI-N — <slug>.md\`. \`[SPEC]\`, \`[READY]\`, \`[RUNNING]\`,
@@ -186,8 +191,11 @@ ${TRACKER_CONTRACT_MARKER}
 имя \`[DONE <первый>-<последний>] <feature-slug>\`, где числа — размах
 идентификаторов, лежащих в каталоге, а при единственном идентификаторе остаётся
 одно число. Отметка снимается, как только в функции снова появляется незакрытая
-работа. Завершённые документы остаются на месте;
-каталога архива нет.
+работа. Завершённые документы могут покинуть трекер: если задан
+\`TRACKER_ARCHIVE_DAYS\`, LFI перемещает закрытые отдельные документы и
+завершённые каталоги функций, к которым столько дней никто не прикасался, в
+\`.scratch/archive/\`, сохраняя их имена. Ничего там не создавай и не ищи там
+текущую работу: архив — место, где лежит закрытая работа, а не часть трекера.
 
 Каждый документ трекера использует имя
 \`[STATUS] LFI-N — <slug>.md\`. \`[SPEC]\`, \`[READY]\`, \`[RUNNING]\`,
