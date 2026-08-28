@@ -44,4 +44,4 @@ Tier: light
 
 ## Blocked by
 
-- [LFI-59 — Archive days setting and run wiring](<[READY] LFI-59 — archive-days-setting-and-run-wiring.md>)
+- [LFI-59 — Archive days setting and run wiring](<[DONE] LFI-59 — archive-days-setting-and-run-wiring.md>)
