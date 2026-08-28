@@ -575,3 +575,98 @@ ${codexCompletionEvent("completed", "implemented")}
   assert.match(validationLog, /validation-line-25/u);
   await assert.rejects(stat(join(lfiRoot, "logs", "failures")));
 });
+
+test("local run completes a task document written while the run is in flight", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-mid-run-task-"));
+  const lfiRoot = join(root, ".lfi");
+  const tasks = join(root, ".scratch");
+  const tools = join(root, "test-tools");
+  const firstPath = join(tasks, "[READY] LFI-1 — first.md");
+  const addedPath = join(tasks, "[READY] LFI-2 — added-mid-run.md");
+  const marker = join(root, "added-mid-run");
+  await mkdir(tasks, { recursive: true });
+  await mkdir(lfiRoot, { recursive: true });
+  await mkdir(tools);
+  await writeFile(join(root, ".gitignore"), ".lfi/*\ntest-tools/\nadded-mid-run\n");
+  await writeFile(
+    join(lfiRoot, "config.env"),
+    serializeEnvConfig({
+      ...DEFAULT_CONFIG,
+      MAX_PARALLEL: 1,
+      MAX_STAGES: 2,
+      VALIDATE_COMMAND: "true",
+    }),
+  );
+  const document = (
+    number: number,
+    title: string,
+    path: string,
+  ): string =>
+    serializeTrackerDocument({
+      id: `LFI-${number}`,
+      number,
+      type: "task",
+      title,
+      status: "ready",
+      blockedBy: [],
+      body: `Create the file for task ${number}.\n`,
+      path,
+    });
+  await writeFile(firstPath, document(1, "First", firstPath));
+  // The agent of the first stage stands in for the person who plans more work
+  // while the run is going: the document lands in the working tree only, and
+  // the next stage selects it.
+  await writeFile(
+    join(tools, "codex"),
+    `#!/bin/sh
+${completeReviewWithNoFindings(codexCompletionEvent("completed", "reviewed"))}
+if [ ! -e '${marker}' ]; then
+  : > '${marker}'
+  cat > '${addedPath}' <<'DOCUMENT'
+${document(2, "Added mid run", addedPath)}DOCUMENT
+fi
+printf 'done\\n' > "$(basename "$PWD").txt"
+${codexCompletionEvent("completed", "implemented")}
+`,
+  );
+  await writeFile(
+    join(tools, "bwrap"),
+    fakeIsolationExecutable(join(lfiRoot, "isolation-calls")),
+  );
+  await chmod(join(tools, "codex"), 0o755);
+  await chmod(join(tools, "bwrap"), 0o755);
+  const git = async (...args: string[]) => {
+    const result = await runCommand("git", args, { cwd: root });
+    assert.equal(result.exitCode, 0, result.stderr);
+  };
+  await git("init", "-b", "main");
+  await git("config", "user.name", "LFI Test");
+  await git("config", "user.email", "lfi@example.test");
+  await git("add", ".");
+  await git("commit", "-m", "test: initialize repository");
+  await addOrigin(git);
+
+  const originalPath = process.env.PATH;
+  const originalLog = console.log;
+  const terminal: string[] = [];
+  process.env.PATH = `${tools}:${originalPath ?? ""}`;
+  console.log = (...values: unknown[]) => {
+    terminal.push(values.join(" "));
+  };
+  try {
+    assert.equal(await runLfi(root, "en"), 0);
+  } finally {
+    console.log = originalLog;
+    process.env.PATH = originalPath;
+  }
+
+  assert.match(terminal.join("\n"), /  Completed: LFI-1, LFI-2/u);
+  const log = await runCommand("git", ["log", "--format=%s"], { cwd: root });
+  assert.match(log.stdout, /chore\(lfi\): complete LFI-2/u);
+  const tracked = await runCommand(
+    "git",
+    ["ls-files", "--error-unmatch", "--", ".scratch/[DONE] LFI-2 — added-mid-run.md"],
+    { cwd: root },
+  );
+  assert.equal(tracked.exitCode, 0, tracked.stderr);
+});

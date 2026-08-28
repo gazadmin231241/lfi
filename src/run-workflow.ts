@@ -191,6 +191,13 @@ export const runLfi = async (
   try {
     for (let stage = 1; stage <= config.MAX_STAGES; stage++) {
       const candidates = await listWork(cwd, completed, selectedIds);
+      // Selection reads the tracker from the working tree, so a document
+      // written while the run is in flight can be selected here even though
+      // startup never committed it. Task and integration worktrees branch from
+      // the base branch, and a document that never reached it cannot be
+      // completed there: the run would finish the work and then fail its own
+      // completion checkpoint. Committing every stage keeps the two in step.
+      await checkpointTracker(cwd, "docs(lfi): update local task tracker");
       const runnable = candidates.flatMap((task) => {
         if (attempted.has(task.id)) return [];
         if (task.executionTier === undefined) {
