@@ -62,4 +62,4 @@ Tier: standard
 
 ## Blocked by
 
-- [LFI-57 — Exclude archive from tracker walk](<[READY] LFI-57 — exclude-archive-from-tracker-walk.md>)
+- [LFI-57 — Exclude archive from tracker walk](<[DONE] LFI-57 — exclude-archive-from-tracker-walk.md>)
