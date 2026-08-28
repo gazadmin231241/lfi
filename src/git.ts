@@ -1,4 +1,4 @@
-import { access, mkdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
 import { withGithubRetry } from "./github-resilience.js";
@@ -32,6 +32,21 @@ export const commitWorktreeChanges = async (
   if (staged.exitCode === 0) return false;
   await git(cwd, ["commit", "-m", message]);
   return true;
+};
+
+/**
+ * Moves a path the way Git understands, so history reads the move as a rename
+ * instead of a deletion beside a file created from nothing. A path Git does not
+ * track still has to move — the tracker of a project that ignores `.scratch`,
+ * for one — so an unhappy `git mv` falls back to a plain filesystem rename.
+ */
+export const gitMove = async (
+  cwd: string,
+  from: string,
+  to: string,
+): Promise<void> => {
+  const moved = await gitResult(cwd, ["mv", "--", from, to]);
+  if (moved.exitCode !== 0) await rename(from, to);
 };
 
 export const localRepoInfo = async (

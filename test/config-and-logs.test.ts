@@ -1055,3 +1055,27 @@ test("doctor looks for skills under LFI_SKILL_ROOT when it is set", async () => 
   assert.equal(implement?.detail, join(skills, "implement"));
   assert.equal(checks.find((check) => check.name === "$tdd")?.ok, false);
 });
+
+test("tracker archiving is off until the threshold is configured", () => {
+  const serialized = serializeEnvConfig(DEFAULT_CONFIG);
+
+  assert.equal(DEFAULT_CONFIG.TRACKER_ARCHIVE_DAYS, 0);
+  assert.ok(
+    serialized.indexOf("LOG_MAX_FILE_MB=") <
+      serialized.indexOf("TRACKER_ARCHIVE_DAYS="),
+  );
+  assert.equal(parseEnvConfig("TRACKER_ARCHIVE_DAYS=14\n").TRACKER_ARCHIVE_DAYS, 14);
+  assert.equal(
+    parseEnvConfig(serializeEnvConfig({ ...DEFAULT_CONFIG, TRACKER_ARCHIVE_DAYS: 14 }))
+      .TRACKER_ARCHIVE_DAYS,
+    14,
+  );
+  assert.throws(
+    () => parseEnvConfig("TRACKER_ARCHIVE_DAYS=-1\n"),
+    /TRACKER_ARCHIVE_DAYS/u,
+  );
+  assert.throws(
+    () => parseEnvConfig("TRACKER_ARCHIVE_DAYS=fortnight\n"),
+    /TRACKER_ARCHIVE_DAYS/u,
+  );
+});

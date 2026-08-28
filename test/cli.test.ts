@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { DEFAULT_CONFIG, serializeEnvConfig } from "../src/config.js";
+import { serializeTrackerDocument } from "../src/local-tracker.js";
 import { runCommand } from "../src/process.js";
 
 const cliPath = join(process.cwd(), "src", "cli.ts");
@@ -50,3 +52,46 @@ test("CLI terminates with exit code on completion", async () => {
   assert.equal(result.exitCode, 0);
 });
 
+
+test("run takes --archive-days as a value and refuses a negative threshold", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "lfi-cli-archive-days-"));
+  await mkdir(join(cwd, ".lfi"), { recursive: true });
+  await mkdir(join(cwd, ".scratch"), { recursive: true });
+  await writeFile(
+    join(cwd, ".lfi", "config.env"),
+    serializeEnvConfig(DEFAULT_CONFIG),
+  );
+  const taskPath = join(cwd, ".scratch", "[READY] LFI-7 — do-the-thing.md");
+  await writeFile(
+    taskPath,
+    serializeTrackerDocument({
+      id: "LFI-7",
+      number: 7,
+      type: "task",
+      title: "Do the thing",
+      status: "ready",
+      blockedBy: [],
+      body: "Build it.\n",
+      path: taskPath,
+    }),
+  );
+  const env = { ...process.env, XDG_CONFIG_HOME: cwd };
+
+  const plan = await runCommand(
+    tsxPath,
+    [cliPath, "--lang", "en", "run", "--archive-days", "14", "--dry-run"],
+    { cwd, env },
+  );
+
+  assert.equal(plan.exitCode, 0, `plan stderr: ${plan.stderr}`);
+  assert.match(plan.stdout, /Runnable: LFI-7 Do the thing/u);
+
+  const refused = await runCommand(
+    tsxPath,
+    [cliPath, "--lang", "en", "run", "--archive-days", "-1", "--dry-run"],
+    { cwd, env },
+  );
+
+  assert.equal(refused.exitCode, 1);
+  assert.match(refused.stderr, /--archive-days/u);
+});

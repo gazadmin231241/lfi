@@ -27,6 +27,12 @@ export interface RunLogContext {
 export interface RunOutput {
   log: (message: string) => void;
   error: (message: string) => void;
+  /**
+   * Writes to the run journal without printing. Detail worth keeping but not
+   * worth a screenful — the full list behind a counted line — goes here. An
+   * output backed by no journal has nothing to record.
+   */
+  record?: (message: string) => void;
   flush: () => Promise<void>;
 }
 
@@ -168,6 +174,9 @@ export const createRunOutput = async (
       const redacted = redactSensitiveText(message);
       console.error(redacted);
       write(redacted);
+    },
+    record: (message) => {
+      write(redactSensitiveText(message));
     },
     flush: () => writes,
   };

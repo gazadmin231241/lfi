@@ -11,6 +11,7 @@ import {
 } from "./config.js";
 import {
   gitCommonDirectory,
+  gitMove,
   reconcileDefaultBranch,
   removeWorktreeAndBranch,
 } from "./git.js";
@@ -26,7 +27,7 @@ import {
   loadPromptTemplates,
   validatePromptTemplates,
 } from "./prompts.js";
-import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printValidationDisabled, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
+import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printTrackerArchive, printValidationDisabled, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
 import { saveRunSummary } from "./run-history.js";
 import { createRunMetrics } from "./run-metrics.js";
 import { listWork } from "./run-source.js";
@@ -36,6 +37,7 @@ import {
   ValidationFailure,
 } from "./runner-support.js";
 import { installedSkillNames } from "./skills.js";
+import { archiveClosedTrackerDocuments } from "./tracker-archive.js";
 import { loadReconciledLocalTracker } from "./tracker-files.js";
 
 // The first of the given attempts reporting the provider's usage allowance
@@ -55,6 +57,9 @@ export const runLfi = async (
   cwd: string,
   language: Language,
   selectedIds: readonly string[] = [],
+  // What this one run was told to do differently from the configuration it
+  // otherwise reads. A threshold typed for a single run has to beat the key.
+  overrides: { archiveDays?: number } = {},
 ): Promise<number> => {
   const lfiRoot = join(cwd, ".lfi");
   const config = await loadConfig(join(lfiRoot, "config.env"));
@@ -85,6 +90,21 @@ export const runLfi = async (
   await configureLocalTrackerStorage(cwd);
   await loadReconciledLocalTracker(join(cwd, ".scratch"));
   await checkpointTracker(cwd, "docs(lfi): update local task tracker");
+  // Retiring closed work happens once, here: after reconciliation has settled
+  // directory names and statuses, and before selected identifiers are read, so
+  // the run never resolves a selector against a document already on its way
+  // out. The move is committed on its own so the stages start on a clean tree;
+  // what moved is reported later, once the run output exists.
+  const trackerArchive = await archiveClosedTrackerDocuments(
+    join(cwd, ".scratch"),
+    {
+      archiveDays: overrides.archiveDays ?? config.TRACKER_ARCHIVE_DAYS,
+      move: (from, to) => gitMove(cwd, from, to),
+    },
+  );
+  if (trackerArchive.archived.length > 0) {
+    await checkpointTracker(cwd, "chore(lfi): archive closed tracker documents");
+  }
   if (selectedIds.length > 0) {
     const tracker = await loadLocalTracker(join(cwd, ".scratch"));
     const blocked = runnableLocalTasks(tracker, selectedIds).blocked;
@@ -144,6 +164,7 @@ export const runLfi = async (
     activeRunName: runId,
   });
   const output = await createRunOutput(logsRoot, startedAt);
+  printTrackerArchive(output, language, trackerArchive);
   if (branchReconciliation.outcome === "fast-forwarded") {
     printDefaultBranchReconciled(output, language, branch);
   }

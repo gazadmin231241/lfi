@@ -41,6 +41,7 @@ const valueOptions = new Set([
   "--model",
   "--reasoning",
   "--log-retention-days",
+  "--archive-days",
 ]);
 const positional: string[] = [];
 for (let index = 0; index < args.length; index++) {
@@ -66,6 +67,23 @@ const option = (name: string): string | undefined => {
 };
 const has = (name: string): boolean => args.includes(name);
 
+/**
+ * Reads a day count given on the command line, holding it to the same rule the
+ * matching configuration key answers to, so a threshold typed for one run is
+ * refused exactly where a threshold left in the configuration would be.
+ */
+const daysOption = (name: string): number | undefined => {
+  const raw = option(name);
+  if (raw === undefined) return undefined;
+  const days = Number(raw);
+  if (!Number.isFinite(days) || days < 0) {
+    throw new Error(
+      `${name} must be zero or greater / должен быть не меньше нуля: ${raw}`,
+    );
+  }
+  return days;
+};
+
 const printHelp = (language: Language) => {
   console.log(
     language === "ru"
@@ -74,7 +92,7 @@ const printHelp = (language: Language) => {
 Использование:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
-  lfi run [LFI-ID|N|N-M...] [--dry-run]
+  lfi run [LFI-ID|N|N-M...] [--dry-run] [--archive-days N]
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
@@ -86,7 +104,7 @@ const printHelp = (language: Language) => {
 Usage:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
-  lfi run [LFI-ID|N|N-M...] [--dry-run]
+  lfi run [LFI-ID|N|N-M...] [--dry-run] [--archive-days N]
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
@@ -320,6 +338,7 @@ const main = async (): Promise<number> => {
   }
   if (command === "run") {
     await requireConfig(language);
+    const archiveDays = daysOption("--archive-days");
     const selected = parseTaskSelectors(positional.slice(1));
     if (has("--dry-run")) {
       const plan = await dryRun(cwd, selected);
@@ -340,7 +359,12 @@ const main = async (): Promise<number> => {
       );
       return 0;
     }
-    return runLfi(cwd, language, selected);
+    return runLfi(
+      cwd,
+      language,
+      selected,
+      archiveDays === undefined ? {} : { archiveDays },
+    );
   }
   if (command === "status") {
     await requireConfig(language);

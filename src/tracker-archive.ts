@@ -58,7 +58,16 @@ const lastTouched = async (
  */
 export const archiveClosedTrackerDocuments = async (
   trackerRoot: string,
-  options: { archiveDays: number; now?: Date },
+  options: {
+    archiveDays: number;
+    now?: Date;
+    /**
+     * How a candidate travels to the archive. A plain filesystem rename is
+     * enough on its own; a caller whose tracker lives under version control
+     * passes a Git move so history reads the trip as a rename.
+     */
+    move?: (from: string, to: string) => Promise<void>;
+  },
 ): Promise<TrackerArchiveResult> => {
   if (options.archiveDays === 0) return { archived: [], collisions: [] };
   const cutoff =
@@ -82,6 +91,7 @@ export const archiveClosedTrackerDocuments = async (
       documents: [document],
     });
   }
+  const move = options.move ?? rename;
   const archiveRoot = join(trackerRoot, TRACKER_ARCHIVE_DIRECTORY);
   const archived: string[] = [];
   const collisions: string[] = [];
@@ -93,7 +103,7 @@ export const archiveClosedTrackerDocuments = async (
       continue;
     }
     await mkdir(archiveRoot, { recursive: true });
-    await rename(candidate.source, destination);
+    await move(candidate.source, destination);
     archived.push(candidate.name);
   }
   return { archived: archived.sort(), collisions: collisions.sort() };

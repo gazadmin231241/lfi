@@ -9,6 +9,8 @@ import type { ExecutionTier } from "./execution-tier.js";
 import type { ReasoningEffort } from "./config.js";
 import type { AgentModel } from "./config.js";
 import { formatRunMetrics, type RunMetricsReport } from "./run-metrics.js";
+import { TRACKER_ARCHIVE_DIRECTORY } from "./tracker-layout.js";
+import type { TrackerArchiveResult } from "./tracker-archive.js";
 
 const majorRule = "=".repeat(50);
 const minorRule = "-".repeat(50);
@@ -232,6 +234,53 @@ export const printDefaultBranchPushed = (
       `Локальная ${branch} опубликована в origin/${branch}`,
     )}`,
   );
+};
+
+/**
+ * Reports what the tracker archive swallowed at the start of the run: a counted
+ * line on screen, because a screenful of retired document names buys nothing,
+ * and the whole list in the journal, because the one document a person came
+ * looking for has to be findable. A run that archived nothing says nothing.
+ */
+export const printTrackerArchive = (
+  output: RunOutput,
+  language: Language,
+  result: TrackerArchiveResult,
+): void => {
+  const { archived, collisions } = result;
+  if (archived.length > 0) {
+    output.log(
+      `    ${localize(
+        language,
+        `Archived ${archived.length} tracker document(s) into .scratch/${TRACKER_ARCHIVE_DIRECTORY}`,
+        `Архивировано ${archived.length} ${pluralizeRu(
+          archived.length,
+          "документ",
+          "документа",
+          "документов",
+        )} трекера в .scratch/${TRACKER_ARCHIVE_DIRECTORY}`,
+      )}`,
+    );
+    output.record?.(
+      [
+        `    ${localize(
+          language,
+          `Archived into .scratch/${TRACKER_ARCHIVE_DIRECTORY}:`,
+          `Архивировано в .scratch/${TRACKER_ARCHIVE_DIRECTORY}:`,
+        )}`,
+        ...archived.map((name) => `      ${name}`),
+      ].join("\n"),
+    );
+  }
+  if (collisions.length > 0) {
+    output.log(
+      `    ${localize(
+        language,
+        `Left in place, the archive already holds the name: ${collisions.join(", ")}`,
+        `Оставлено на месте, имя уже занято в архиве: ${collisions.join(", ")}`,
+      )}`,
+    );
+  }
 };
 
 export const printPushNote = (

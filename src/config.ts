@@ -46,6 +46,7 @@ export interface LfiConfig {
   MAX_STAGES: number;
   LOG_RETENTION_DAYS: number;
   LOG_MAX_FILE_MB: number;
+  TRACKER_ARCHIVE_DAYS: number;
   IDLE_TIMEOUT_MINUTES: number;
   BASE_BRANCH: string;
   VALIDATE_COMMAND: string;
@@ -76,6 +77,7 @@ export const DEFAULT_CONFIG: LfiConfig = {
   MAX_STAGES: 10,
   LOG_RETENTION_DAYS: 3,
   LOG_MAX_FILE_MB: 5,
+  TRACKER_ARCHIVE_DAYS: 0,
   IDLE_TIMEOUT_MINUTES: 15,
   BASE_BRANCH: "main",
   VALIDATE_COMMAND: "",
@@ -128,6 +130,8 @@ const configComments = {
       MAX_STAGES: "maximum stages per run",
       LOG_RETENTION_DAYS: "days to keep logs",
       LOG_MAX_FILE_MB: "megabytes a single log file may reach before its oldest runs are dropped; zero keeps every run",
+      TRACKER_ARCHIVE_DAYS:
+        "days an untouched closed tracker document waits before moving into .scratch/archive; zero keeps everything in place",
       IDLE_TIMEOUT_MINUTES: "silent minutes before an agent is treated as stuck",
       EXCLUDED_TOOLS: "comma-separated tools withheld from agents; honoured by pi, claude and dsh only",
       ISOLATION_PROVIDER: "local sandboxes execution; none requires a disposable environment",
@@ -162,6 +166,8 @@ const configComments = {
       MAX_STAGES: "максимум этапов за запуск",
       LOG_RETENTION_DAYS: "число дней хранения журналов",
       LOG_MAX_FILE_MB: "мегабайты, до которых растёт один файл журнала, прежде чем самые старые запуски отбрасываются; ноль хранит все запуски",
+      TRACKER_ARCHIVE_DAYS:
+        "дни, которые нетронутый закрытый документ трекера ждёт до переезда в .scratch/archive; ноль оставляет всё на месте",
       IDLE_TIMEOUT_MINUTES: "минуты молчания до признания агента зависшим",
       EXCLUDED_TOOLS: "инструменты через запятую, недоступные агентам; учитывают только pi, claude и dsh",
       ISOLATION_PROVIDER: "local изолирует выполнение; none требует одноразовой среды",
@@ -219,6 +225,7 @@ export const serializeEnvConfig = (
       "VALIDATION_REPAIR_ATTEMPTS",
       "LOG_RETENTION_DAYS",
       "LOG_MAX_FILE_MB",
+      "TRACKER_ARCHIVE_DAYS",
       "IDLE_TIMEOUT_MINUTES",
       "EXCLUDED_TOOLS",
     ]),
@@ -326,6 +333,7 @@ export const parseEnvConfig = (source: string): LfiConfig => {
       case "VALIDATION_REPAIR_ATTEMPTS":
       case "LOG_RETENTION_DAYS":
       case "LOG_MAX_FILE_MB":
+      case "TRACKER_ARCHIVE_DAYS":
       case "IDLE_TIMEOUT_MINUTES":
         result[key] = Number(value);
         break;
@@ -546,6 +554,14 @@ export const validateConfig = (config: LfiConfig): LfiConfig => {
   if (!Number.isFinite(config.LOG_MAX_FILE_MB) || config.LOG_MAX_FILE_MB < 0) {
     throw new Error(
       "LOG_MAX_FILE_MB must be zero or greater / должен быть не меньше нуля.",
+    );
+  }
+  if (
+    !Number.isFinite(config.TRACKER_ARCHIVE_DAYS) ||
+    config.TRACKER_ARCHIVE_DAYS < 0
+  ) {
+    throw new Error(
+      "TRACKER_ARCHIVE_DAYS must be zero or greater / должен быть не меньше нуля.",
     );
   }
   if (

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ensureTaskWorktree, fastForwardFromOrigin } from "../src/git.js";
+import { ensureTaskWorktree, fastForwardFromOrigin, gitMove } from "../src/git.js";
 import { runCommand } from "../src/process.js";
 
 const gitIn = async (cwd: string, ...args: string[]) => {
@@ -163,5 +163,23 @@ test("worktree setup failures redact sensitive output", async () => {
       error instanceof Error &&
       error.message.includes("[REDACTED]") &&
       !error.message.includes(secret),
+  );
+});
+
+test("moving a tracked path with Git stages the move as a rename", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-git-move-"));
+  await gitIn(root, "init", "-b", "main", ".");
+  await gitIn(root, "config", "user.name", "LFI Test");
+  await gitIn(root, "config", "user.email", "lfi@example.test");
+  await writeFile(join(root, "note.md"), "kept text\n");
+  await gitIn(root, "add", "note.md");
+  await gitIn(root, "commit", "-m", "test: seed a document");
+  await mkdir(join(root, "archive"), { recursive: true });
+
+  await gitMove(root, join(root, "note.md"), join(root, "archive", "note.md"));
+
+  assert.equal(
+    await gitIn(root, "diff", "--cached", "--name-status", "-M"),
+    "R100\tnote.md\tarchive/note.md",
   );
 });

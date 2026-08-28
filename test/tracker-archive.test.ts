@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, stat, utimes, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -265,5 +273,42 @@ test("a zero threshold moves nothing and creates no archive directory", async ()
   assert.deepEqual(await entries(root), [
     "[DONE 1-2] shipped-thing",
     "[DONE] LFI-3 — settled-question.md",
+  ]);
+});
+
+test("the caller supplies how a document moves, so a Git move can replace a plain rename", async () => {
+  const root = await trackerRoot();
+  await writeDocument(
+    root,
+    "[DONE 1-1] shipped-thing/[SPEC] LFI-1 — shipped-thing.md",
+    "spec",
+    daysAgo(30),
+  );
+  await writeDocument(
+    root,
+    "[DONE 1-1] shipped-thing/issues/[DONE] LFI-2 — do-the-thing.md",
+    "task",
+    daysAgo(30),
+  );
+  const moves: [string, string][] = [];
+
+  const result = await archiveClosedTrackerDocuments(root, {
+    archiveDays: 14,
+    now,
+    move: async (from, to) => {
+      moves.push([from, to]);
+      await rename(from, to);
+    },
+  });
+
+  assert.deepEqual(result.archived, ["[DONE 1-1] shipped-thing"]);
+  assert.deepEqual(moves, [
+    [
+      join(root, "[DONE 1-1] shipped-thing"),
+      join(root, "archive", "[DONE 1-1] shipped-thing"),
+    ],
+  ]);
+  assert.deepEqual(await entries(join(root, "archive")), [
+    "[DONE 1-1] shipped-thing",
   ]);
 });
