@@ -55,4 +55,4 @@ Tier: deep
 
 ## Blocked by
 
-- [LFI-58 — Archive closed documents operation](<[READY] LFI-58 — archive-closed-documents-operation.md>)
+- [LFI-58 — Archive closed documents operation](<[DONE] LFI-58 — archive-closed-documents-operation.md>)
