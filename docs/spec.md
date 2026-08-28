@@ -10,9 +10,10 @@ implementation of local Markdown tasks with pluggable coding agents.
 2. Local tracker documents are versioned under `.scratch/`: each
    specification has a directory containing its specification document and
    `issues/` subdirectory, while tasks without a specification are at the root.
-   Completed tasks stay in place; there is no archive directory, and a feature
-   whose tasks are all closed is marked in its directory name
-   (`[DONE <first>-<last>] <slug>`). All documents
+   A feature whose tasks are all closed is marked in its directory name
+   (`[DONE <first>-<last>] <slug>`). When `TRACKER_ARCHIVE_DAYS` is set, LFI
+   moves closed standalone documents and completed feature directories
+   untouched for that many days into `.scratch/archive/`. All documents
    share one stable `LFI-N` namespace. Transient state remains ignored. Status
    exists only in the filename; `Type:`, `Blocked by:`, and `Tier:` are plain
    marker lines in the Markdown body.

@@ -74,8 +74,10 @@ is created, including when the specification document is renamed. The
 directory's completion mark is LFI's own: once a feature has tasks and every one
 of them is done or cancelled, the directory reads
 `[DONE <first>-<last>] <slug>`, spanning the identifiers it holds, and the mark
-comes off again as soon as open work returns. Completed tasks remain beside
-their specification; there is no archive directory. These files are versioned; `.lfi/logs`, `.lfi/state`, and
+comes off again as soon as open work returns. When `TRACKER_ARCHIVE_DAYS` is
+set, LFI moves closed standalone documents and completed feature directories
+untouched for that many days into `.scratch/archive/`, keeping their names;
+never create documents there or look there for current work. These files are versioned; `.lfi/logs`, `.lfi/state`, and
 `.lfi/worktrees` remain local. Documents use plain Markdown marker lines and one
 shared `LFI-N` ID sequence. Status is derived only from the filename;
 in-progress and blocked display states are derived from run state and blockers.
@@ -416,6 +418,12 @@ beside the logs. Age alone does not bound a busy log, so `LOG_MAX_FILE_MB`
 the ceiling its oldest whole runs are dropped, so the runs that remain stay
 readable end to end. `run.log` is capped at the start of each run rather than
 during one.
+
+`TRACKER_ARCHIVE_DAYS` (`0` by default, disabling the mechanism) ages
+completed tracker documents out the same way: once a standalone document or a
+fully completed feature directory has gone that many days without a touch to
+any of its documents, `lfi run` moves it into `.scratch/archive/` at the start
+of the run and commits the move. 14 days is the recommended value.
 
 ## Development
 
