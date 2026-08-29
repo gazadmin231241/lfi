@@ -18,10 +18,13 @@ import type { PromptTemplates } from "./prompts.js";
 import { type RunMetrics } from "./run-metrics.js";
 import type { Attempt } from "./runner-types.js";
 import {
+  clearDeliveryObstructions,
+  logDeliveryObstruction,
   logRelocation,
   relocateIntegration,
   relocationNote,
   withIntegrationSession,
+  type DeliveryObstruction,
   type Relocation,
 } from "./integration-relocate.js";
 import {
@@ -301,19 +304,33 @@ export const integrateAttempts = async (options: {
       // meantime, preserve the branch instead of looping against a moving base.
       if (relocation.outcome === "relocated") hostUpdate = await fastForward();
     }
+    let obstruction: DeliveryObstruction = { outcome: "not-applicable" };
+    if (hostUpdate.exitCode !== 0) {
+      // git also refuses a fast-forward when local files sit on paths the
+      // update must write; untracked byte-identical copies are safe to clear.
+      obstruction = await clearDeliveryObstructions({
+        cwd: options.cwd,
+        branch: integration.branch,
+      });
+      await logDeliveryObstruction(options.log, obstruction);
+      if (obstruction.outcome === "cleared") hostUpdate = await fastForward();
+    }
     if (hostUpdate.exitCode !== 0) {
       preserveIntegration = true;
       const note = relocationNote(relocation, options.language);
-      throw new Error(
-        [
-          localize(
-            options.language,
-            `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Reconcile or relocate the divergent local commits, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
-            `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. Согласуйте или перенесите расходящиеся локальные коммиты, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
-          ),
-          ...(note ? [note] : []),
-        ].join(" "),
-      );
+      const failure =
+        obstruction.outcome === "blocked" && obstruction.paths.length > 0
+          ? localize(
+              options.language,
+              `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Local changes or untracked files sit on paths the update must write: ${obstruction.paths.join(", ")}. Move or remove them, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
+              `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. На путях, которые должно записать обновление, лежат локальные изменения или неотслеживаемые файлы: ${obstruction.paths.join(", ")}. Уберите или перенесите их, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
+            )
+          : localize(
+              options.language,
+              `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Reconcile or relocate the divergent local commits, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
+              `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. Согласуйте или перенесите расходящиеся локальные коммиты, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
+            );
+      throw new Error([failure, ...(note ? [note] : [])].join(" "));
     }
     const sha = (await git(options.cwd, ["rev-parse", "HEAD"])).stdout.trim();
     let push: "pushed" | "deferred" = "pushed";
