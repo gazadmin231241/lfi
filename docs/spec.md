@@ -37,7 +37,12 @@ implementation of local Markdown tasks with pluggable coding agents.
    repository-wide validation on the final review-adjusted code.
 8. A worker result is accepted only when the selected agent exits successfully,
    emits the required tagged completion block with `completed` status, and
-   creates commits ahead of the base. Uncommitted changes never reject an
+   creates commits ahead of the base. A session that exits successfully but
+   emits no completion block at all reports nothing about work it may well have
+   done, so it is given one more turn — told to inspect the worktree, finish
+   only what is missing, and report — before the attempt is judged. A block
+   that arrives malformed, a non-zero exit, and a refusal by the provider each
+   state their own reason and are judged as they are. Uncommitted changes never reject an
    attempt: only committed work reaches integration, and a worktree left dirty
    is preserved with its path and cleanup command instead of being removed.
    Agents, setup, and validation commands run inside LFI's isolation boundary;

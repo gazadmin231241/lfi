@@ -9,6 +9,7 @@ import {
   completionBlockClose,
   completionBlockOpen,
   extractCompletionResult,
+  type CompletionFailure,
 } from "./completion-result.js";
 import type { ReasoningEffort } from "./config.js";
 import { localize, type Language } from "./i18n.js";
@@ -30,7 +31,8 @@ import {
   readEventUsage,
   usageLabel,
 } from "./agent-usage.js";
-import { totalInputTokens, type TokenUsage } from "./run-metrics.js";
+import { addUsage, totalInputTokens, type TokenUsage } from "./run-metrics.js";
+import { isShutdownRequested } from "./process.js";
 import {
   extractProviderLimitResetHint,
   isProviderLimitError,
@@ -260,6 +262,8 @@ export const dshModelSelection = (model?: string): DshModelSelection => {
 export interface AgentRunResult {
   exitCode: number;
   status: "completed" | "incomplete" | undefined;
+  /** Why the completion block could not be read, when it could not be. */
+  completionFailure: CompletionFailure | undefined;
   summary: string;
   unavailableModel: boolean;
   unsupportedReasoning: boolean;
@@ -708,7 +712,7 @@ export const readAgentEvent = (
   }
 };
 
-export const runAgent = async (options: {
+type AgentRunOptions = {
   agent: AgentProvider;
   cwd: string;
   prompt: string;
@@ -725,7 +729,11 @@ export const runAgent = async (options: {
   writableDirectories?: readonly string[];
   excludedTools?: readonly string[];
   completionGraceMs?: number;
-}): Promise<AgentRunResult> => {
+};
+
+const runAgentInvocation = async (
+  options: AgentRunOptions,
+): Promise<AgentRunResult> => {
   if (
     !options.prompt.includes(completionBlockOpen) ||
     !options.prompt.includes(completionBlockClose)
@@ -875,6 +883,7 @@ export const runAgent = async (options: {
     return {
       exitCode,
       status,
+      completionFailure: parsed.ok ? undefined : parsed.failure,
       summary,
       unavailableModel: isUnavailableModelError(options.agent, combinedOutput),
       unsupportedReasoning: isUnsupportedReasoningError(
@@ -897,4 +906,79 @@ export const runAgent = async (options: {
       await ownedSession?.close();
     }
   }
+};
+
+/**
+ * What the second turn is told after a session ended without a completion
+ * block. It cannot know how far the first one got, so it is pointed at the
+ * worktree rather than at the prompt: whatever is already there is the work,
+ * and only what is missing is left to do. The last line names the way a turn
+ * usually ends this way — the agent starts a check in the background and hands
+ * its turn back to wait for it, which for LFI is a session that never reported.
+ */
+const completionRetryPrompt = (options: AgentRunOptions): string =>
+  [
+    options.prompt,
+    "",
+    localize(
+      options.language,
+      [
+        "A previous session on this exact task ended without the LFI completion block, so its outcome could not be recorded and this is a second and final turn.",
+        "The working tree may already hold part or all of that work: inspect it first, do only what is still missing, and end this turn with the completion block.",
+        "Never hand back the turn while waiting on something: run every command in the foreground and wait for it there.",
+      ].join(" "),
+      [
+        "Предыдущая сессия по этой же задаче завершилась без блока завершения LFI, поэтому её результат не был засчитан; это второй и последний заход.",
+        "В рабочем дереве уже может лежать часть работы или вся она: сначала осмотри его, доделай только недостающее и заверши ход блоком завершения.",
+        "Никогда не возвращай ход, ожидая чего-либо: выполняй каждую команду на переднем плане и дожидайся её там.",
+      ].join(" "),
+    ),
+  ].join("\n");
+
+/**
+ * Runs the agent, and gives it one more turn when the first ended without the
+ * completion block LFI reads an outcome from.
+ *
+ * A missing block is not evidence the work failed — an agent that finishes its
+ * changes and then hands the turn back to wait on something reports nothing,
+ * and the attempt would be spent on a session that never said what it did. A
+ * run that failed for a stated reason is not retried: a provider that refused
+ * the model or exhausted its allowance, a process that exited non-zero, and a
+ * block that arrived malformed all describe themselves, and repeating them
+ * would buy the same answer twice.
+ */
+export const runAgent = async (
+  options: AgentRunOptions,
+): Promise<AgentRunResult> => {
+  const first = await runAgentInvocation(options);
+  if (
+    first.completionFailure !== "missing_block" ||
+    first.exitCode !== 0 ||
+    first.providerLimitReached ||
+    first.unavailableModel ||
+    first.unsupportedReasoning ||
+    isShutdownRequested()
+  ) {
+    return first;
+  }
+  const notice = `[${options.prefix}] ${localize(
+    options.language,
+    "No LFI completion block; giving the agent one more turn.",
+    "Блок завершения LFI не получен; агенту даётся ещё один заход.",
+  )}`;
+  if (options.log.output) options.log.output.log(notice);
+  else console.log(notice);
+  const second = await runAgentInvocation({
+    ...options,
+    prompt: completionRetryPrompt(options),
+  });
+  const usage = addUsage(first.usage, second.usage);
+  return {
+    ...second,
+    // Both turns are the one attempt LFI is paying for, so what they cost and
+    // how long they took are reported together.
+    usage,
+    totalInputTokens: totalInputTokens(usage),
+    durationMs: first.durationMs + second.durationMs,
+  };
 };

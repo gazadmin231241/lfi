@@ -3,6 +3,12 @@ export const completionBlockClose = "</lfi:completion>";
 
 export type CompletionStatus = "completed" | "incomplete";
 
+/** Why an agent's output could not be read as a completion block. */
+export type CompletionFailure =
+  | "missing_block"
+  | "malformed_json"
+  | "invalid_shape";
+
 export type CompletionResult =
   | {
       ok: true;
@@ -11,7 +17,7 @@ export type CompletionResult =
     }
   | {
       ok: false;
-      failure: "missing_block" | "malformed_json" | "invalid_shape";
+      failure: CompletionFailure;
       summary: string;
     };
 
