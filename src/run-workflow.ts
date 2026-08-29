@@ -373,6 +373,9 @@ export const runLfi = async (
         if (integration.push === "deferred") {
           printPushNote(output, integration.pushNote ?? "");
         }
+        if (integration.deliveryNote !== undefined) {
+          printPushNote(output, integration.deliveryNote);
+        }
         for (const attempt of accepted) {
           completed.add(attempt.task.id);
           // The acceptance has been delivered, so the record that guarded it

@@ -58,10 +58,17 @@ implementation of local Markdown tasks with pluggable coding agents.
 10. The validated integration branch is pushed to the configured default
     branch on GitHub. When git refuses the local fast-forward even though the
     base did not diverge, the cause is a local file on a path the update must
-    write: an untracked file whose bytes already equal what the branch
+    write. An untracked file whose bytes already equal what the branch
     delivers there is removed and the fast-forward retried — the retry writes
-    the identical content back — while any other obstruction fails the
-    delivery with the blocking paths named, never blamed on divergent commits.
+    the identical content back. Real local edits are set aside in a labeled
+    git stash, the delivery lands, and the edits are reapplied on top; a
+    conflicting reapply is resolved in place by the merge agent as uncommitted
+    work in the operator's checkout — the host branch stays the delivered
+    revision, and the original edits also stay in the stash. When even that
+    fails, the delivered content stands and the edits wait in the stash, said
+    so in the run summary. Only an obstruction the stash cannot take fails the
+    delivery, with the blocking paths named, never blamed on divergent
+    commits.
 11. Successful worktrees/branches are removed unless they hold uncommitted
     changes; unfinished ones persist and are updated from the latest base
     before another attempt. `lfi run` does not touch the host working tree's

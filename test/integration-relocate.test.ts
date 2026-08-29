@@ -204,28 +204,28 @@ test("a red re-check after relocation preserves the validated branch untouched",
   assert.equal(preserved.stdout.trim(), "chore(lfi): complete LFI-1");
 });
 
-test("a fast-forward blocked by the host worktree is never relocated", async () => {
+test("a fast-forward blocked by the host worktree is delivered without relocation", async () => {
   const fixture = await relocationRepository("relocate-dirty");
 
-  await assert.rejects(
-    runIntegration(fixture, {
-      runId: "relocate-dirty",
-      language: "en",
-      validateCommand: `printf 'run\\n' >> ${fixture.validationRuns}`,
-      beforeHostUpdate: async () => {
-        // The base did not move; an untracked file blocks the fast-forward.
-        await writeFile(join(fixture.root, "worker.txt"), "local edit\n");
-      },
-    }),
-    (error: Error) => {
-      assert.match(error.message, /nothing was delivered/u);
-      assert.doesNotMatch(error.message, /onto the updated base/u);
-      return true;
+  const result = await runIntegration(fixture, {
+    runId: "relocate-dirty",
+    language: "en",
+    validateCommand: `printf 'run\\n' >> ${fixture.validationRuns}`,
+    beforeHostUpdate: async () => {
+      // The base did not move; a differing untracked file obstructs the
+      // fast-forward and is set aside into the stash, not relocated over.
+      await writeFile(join(fixture.root, "worker.txt"), "local edit\n");
     },
-  );
+  });
 
-  // No re-check: the original validation is the only run.
+  assert.equal(result.delivered, true);
+  assert.match(result.deliveryNote ?? "", /kept in git stash/u);
+  // No re-check: the original validation is the only run — nothing relocated.
   assert.equal(await countValidationRuns(fixture.validationRuns), 1);
+  assert.equal(
+    await readFile(join(fixture.root, "worker.txt"), "utf8"),
+    "worker\n",
+  );
 });
 
 test("a conflicting relocation is resolved by the integration merge agent", async () => {

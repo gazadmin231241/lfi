@@ -19,12 +19,16 @@ import { type RunMetrics } from "./run-metrics.js";
 import type { Attempt } from "./runner-types.js";
 import {
   clearDeliveryObstructions,
+  deliveryFailureMessage,
   logDeliveryObstruction,
+  reapplyStashedEdits,
+  type DeliveryObstruction,
+} from "./delivery-obstruction.js";
+import {
   logRelocation,
   relocateIntegration,
   relocationNote,
   withIntegrationSession,
-  type DeliveryObstruction,
   type Relocation,
 } from "./integration-relocate.js";
 import {
@@ -130,6 +134,8 @@ export const integrateAttempts = async (options: {
   delivered: true;
   push: "pushed" | "deferred";
   pushNote?: string;
+  /** What happened to local edits that sat on delivered paths, when any did. */
+  deliveryNote?: string;
 }> => {
   const integrationAgent = resolveIntegrationModel(options.config).agent;
   // Combined validation belongs to no single task, so its repairs are booked
@@ -313,23 +319,45 @@ export const integrateAttempts = async (options: {
         branch: integration.branch,
       });
       await logDeliveryObstruction(options.log, obstruction);
-      if (obstruction.outcome === "cleared") hostUpdate = await fastForward();
+      if (
+        obstruction.outcome === "cleared" ||
+        obstruction.outcome === "stashed"
+      ) {
+        hostUpdate = await fastForward();
+      }
+    }
+    let deliveryNote: string | undefined;
+    if (obstruction.outcome === "stashed") {
+      if (hostUpdate.exitCode === 0) {
+        deliveryNote = await reapplyStashedEdits({
+          cwd: options.cwd,
+          paths: obstruction.paths,
+          config: options.config,
+          gitDirectory: options.gitDirectory,
+          log: options.log,
+          language: options.language,
+          taskId: integrationTaskId,
+          ...(options.metrics ? { metrics: options.metrics } : {}),
+          ...(options.promptTemplates
+            ? { promptTemplate: options.promptTemplates.merge }
+            : {}),
+        });
+      } else {
+        // The retried fast-forward failed anyway: hand the operator their
+        // tree back exactly as it was before judging the failure.
+        await gitResult(options.cwd, ["stash", "pop"]);
+      }
     }
     if (hostUpdate.exitCode !== 0) {
       preserveIntegration = true;
       const note = relocationNote(relocation, options.language);
-      const failure =
-        obstruction.outcome === "blocked" && obstruction.paths.length > 0
-          ? localize(
-              options.language,
-              `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Local changes or untracked files sit on paths the update must write: ${obstruction.paths.join(", ")}. Move or remove them, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
-              `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. На путях, которые должно записать обновление, лежат локальные изменения или неотслеживаемые файлы: ${obstruction.paths.join(", ")}. Уберите или перенесите их, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
-            )
-          : localize(
-              options.language,
-              `Could not fast-forward local ${options.baseBranch} to the validated result, so nothing was delivered. Reconcile or relocate the divergent local commits, then retry: git merge --ff-only ${integration.branch}. The integration branch was preserved at ${integration.path}.`,
-              `Не удалось обновить локальную ${options.baseBranch} до проверенного результата fast-forward, работа не доставлена. Согласуйте или перенесите расходящиеся локальные коммиты, затем повторите: git merge --ff-only ${integration.branch}. Интеграционная ветка сохранена в ${integration.path}.`,
-            );
+      const failure = deliveryFailureMessage({
+        language: options.language,
+        baseBranch: options.baseBranch,
+        branch: integration.branch,
+        path: integration.path,
+        obstruction,
+      });
       throw new Error([failure, ...(note ? [note] : [])].join(" "));
     }
     const sha = (await git(options.cwd, ["rev-parse", "HEAD"])).stdout.trim();
@@ -357,6 +385,7 @@ export const integrateAttempts = async (options: {
       delivered: true,
       push,
       ...(pushNote === undefined ? {} : { pushNote }),
+      ...(deliveryNote === undefined ? {} : { deliveryNote }),
     };
   } catch (error) {
     if (preserveIntegration) throw error;

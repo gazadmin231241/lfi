@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,16 +7,21 @@ import test from "node:test";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { integrateAttempts } from "../src/integration.js";
 import { runCommand } from "../src/process.js";
+import { codexCompletionEvent } from "./helpers/agent-events.js";
 import { useFixtureSkillRoot } from "./support.js";
 
 // Prompt rendering inlines skill bodies, so stock templates need a skill root
 // that does not depend on what this machine has installed.
 useFixtureSkillRoot();
 
+const NOTES = "alpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\nomega\n";
+const NOTES_DELIVERED = NOTES.replace("alpha", "alpha worker");
+
 /**
  * A repository whose fast-forward delivery is about to be obstructed: the
- * worker branch adds `worker.txt`, and each test plants a local file at that
- * path on the host before delivery.
+ * worker branch adds `worker.txt` and edits the first line of `notes.txt`,
+ * and each test plants a local file or edit on one of those paths before
+ * delivery.
  */
 const obstructedRepository = async (prefix: string) => {
   const root = await mkdtemp(join(tmpdir(), `lfi-${prefix}-`));
@@ -32,7 +37,7 @@ const obstructedRepository = async (prefix: string) => {
   await git("config", "user.name", "LFI Test");
   await git("config", "user.email", "lfi@example.test");
   await writeFile(join(root, ".gitignore"), ".lfi/*\n");
-  await writeFile(join(root, "base.txt"), "base\n");
+  await writeFile(join(root, "notes.txt"), NOTES);
   await git("add", ".");
   await git("commit", "-m", "test: initialize repository");
   const remote = await mkdtemp(join(tmpdir(), `lfi-${prefix}-origin-`));
@@ -42,7 +47,8 @@ const obstructedRepository = async (prefix: string) => {
   await git("push", "-u", "origin", "main");
   await git("switch", "-c", "lfi/lfi-1");
   await writeFile(join(root, "worker.txt"), "worker\n");
-  await git("add", "worker.txt");
+  await writeFile(join(root, "notes.txt"), NOTES_DELIVERED);
+  await git("add", "worker.txt", "notes.txt");
   await git("commit", "-m", "feat: worker result");
   await git("switch", "main");
   return { root, worktreesRoot, logs, git };
@@ -113,6 +119,11 @@ const runIntegration = (
     beforeHostUpdate: options.beforeHostUpdate,
   });
 
+const stashCount = async (root: string): Promise<number> => {
+  const list = await runCommand("git", ["stash", "list"], { cwd: root });
+  return list.stdout.split("\n").filter(Boolean).length;
+};
+
 test("an untracked byte-identical copy on a delivered path is cleared and the work delivered", async () => {
   const fixture = await obstructedRepository("obstruction-identical");
 
@@ -128,6 +139,7 @@ test("an untracked byte-identical copy on a delivered path is cleared and the wo
 
   assert.equal(result.delivered, true);
   assert.equal(result.preserveIntegration, false);
+  assert.equal(result.deliveryNote, undefined);
   const delivered = await runCommand("git", ["log", "--format=%s", "main"], {
     cwd: fixture.root,
   });
@@ -136,50 +148,120 @@ test("an untracked byte-identical copy on a delivered path is cleared and the wo
     await readFile(join(fixture.root, "worker.txt"), "utf8"),
     "worker\n",
   );
-  const clean = await runCommand(
-    "git",
-    ["status", "--porcelain", "--", "worker.txt"],
-    { cwd: fixture.root },
-  );
-  assert.equal(clean.stdout.trim(), "");
+  assert.equal(await stashCount(fixture.root), 0);
 });
 
-test("an untracked file with different content blocks delivery and is named in the failure", async () => {
+test("an untracked file with different content is kept in the stash and the work delivered", async () => {
   const fixture = await obstructedRepository("obstruction-differing");
 
-  await assert.rejects(
-    runIntegration(fixture, {
-      runId: "obstruction-differing",
-      language: "ru",
-      beforeHostUpdate: async () => {
-        await writeFile(join(fixture.root, "worker.txt"), "local\n");
-      },
-    }),
-    (error: Error) => {
-      assert.match(
-        error.message,
-        /локальные изменения или неотслеживаемые файлы: worker\.txt/u,
-      );
-      assert.doesNotMatch(error.message, /расходящиеся локальные коммиты/u);
-      return true;
+  const result = await runIntegration(fixture, {
+    runId: "obstruction-differing",
+    language: "ru",
+    beforeHostUpdate: async () => {
+      await writeFile(join(fixture.root, "worker.txt"), "local\n");
     },
-  );
+  });
 
-  // The differing local file is untouched, and nothing reached main.
+  assert.equal(result.delivered, true);
+  // The delivered content stands; the differing local version waits in the
+  // stash instead of blocking the whole delivery.
   assert.equal(
     await readFile(join(fixture.root, "worker.txt"), "utf8"),
-    "local\n",
+    "worker\n",
   );
-  const hostHead = await runCommand("git", ["log", "-1", "--format=%s"], {
-    cwd: fixture.root,
-  });
-  assert.equal(hostHead.stdout.trim(), "test: initialize repository");
-  // The preserved integration worktree still exists for the manual retry.
-  const preserved = await runCommand(
+  assert.match(result.deliveryNote ?? "", /сохранены в git stash/u);
+  assert.match(result.deliveryNote ?? "", /worker\.txt/u);
+  assert.equal(await stashCount(fixture.root), 1);
+  const shown = await runCommand(
     "git",
-    ["branch", "--list", "lfi/integration-*"],
+    ["show", "stash@{0}^3:worker.txt"],
     { cwd: fixture.root },
   );
-  assert.notEqual(preserved.stdout.trim(), "");
-  await access(fixture.worktreesRoot);
+  assert.equal(shown.stdout, "local\n");
+});
+
+test("local edits away from the delivered lines are reapplied on top of the delivery", async () => {
+  const fixture = await obstructedRepository("obstruction-reapply");
+
+  const result = await runIntegration(fixture, {
+    runId: "obstruction-reapply",
+    language: "ru",
+    // The worker edits the first line of notes.txt; the operator's draft edits
+    // the last one, so the reapply merges cleanly.
+    beforeHostUpdate: async () => {
+      await writeFile(
+        join(fixture.root, "notes.txt"),
+        NOTES.replace("omega", "omega local"),
+      );
+    },
+  });
+
+  assert.equal(result.delivered, true);
+  assert.match(result.deliveryNote ?? "", /наложены обратно/u);
+  const notes = await readFile(join(fixture.root, "notes.txt"), "utf8");
+  assert.match(notes, /alpha worker/u);
+  assert.match(notes, /omega local/u);
+  // The reapplied edit is uncommitted local work again, and the stash entry
+  // was consumed by the clean pop.
+  const status = await runCommand(
+    "git",
+    ["status", "--porcelain", "--", "notes.txt"],
+    { cwd: fixture.root },
+  );
+  assert.match(status.stdout, /^ M notes\.txt/u);
+  assert.equal(await stashCount(fixture.root), 0);
+});
+
+test("a conflicting reapply is resolved in place by the merge agent without a commit", async () => {
+  const fixture = await obstructedRepository("obstruction-agent");
+  const tools = join(fixture.root, ".lfi", "tools");
+  await mkdir(tools, { recursive: true });
+  const merged = NOTES.replace("alpha", "alpha merged");
+  await writeFile(
+    join(tools, "codex"),
+    `#!/bin/sh
+printf '%b' '${merged.replace(/\n/g, "\\n")}' > notes.txt
+${codexCompletionEvent("completed", "resolved delivery conflict")}
+`,
+  );
+  await chmod(join(tools, "codex"), 0o755);
+
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${tools}:${originalPath ?? ""}`;
+  let result;
+  try {
+    result = await runIntegration(fixture, {
+      runId: "obstruction-agent",
+      language: "ru",
+      // Both sides edit the first line of notes.txt: the reapply conflicts.
+      beforeHostUpdate: async () => {
+        await writeFile(
+          join(fixture.root, "notes.txt"),
+          NOTES.replace("alpha", "alpha local"),
+        );
+      },
+    });
+  } finally {
+    process.env.PATH = originalPath;
+  }
+
+  assert.equal(result.delivered, true);
+  assert.match(result.deliveryNote ?? "", /агент слияния разрешил конфликт/u);
+  assert.equal(
+    await readFile(join(fixture.root, "notes.txt"), "utf8"),
+    merged,
+  );
+  // The host branch is exactly the delivered revision; the resolution is
+  // uncommitted local work, and the original draft is still in the stash.
+  const head = await runCommand("git", ["log", "-1", "--format=%s"], {
+    cwd: fixture.root,
+  });
+  assert.equal(head.stdout.trim(), "chore(lfi): complete LFI-1");
+  const status = await runCommand(
+    "git",
+    ["status", "--porcelain", "--", "notes.txt"],
+    { cwd: fixture.root },
+  );
+  assert.match(status.stdout, /^ M notes\.txt/u);
+  assert.equal(await stashCount(fixture.root), 1);
 });

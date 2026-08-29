@@ -1,4 +1,5 @@
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { runAgent } from "./agent-provider.js";
 import {
@@ -324,4 +325,142 @@ export const validateIntegration = async (options: {
       diagnostic,
     );
   }
+};
+
+/**
+ * Resolves conflict markers in the operator's own checkout without committing.
+ *
+ * This is the one agent call that runs against the host working tree rather
+ * than an LFI worktree: after a delivery, stashed local edits that conflicted
+ * with the delivered content are merged in place. The host branch must stay
+ * exactly the delivered revision and the resolution must stay uncommitted
+ * local work, so a commit made despite instructions is unwound, the scope is
+ * enforced, and any stray change outside it is reverted before judging the
+ * result.
+ */
+export const resolveConflictsInPlaceWithAgent = async (options: {
+  cwd: string;
+  context: string;
+  config: LfiConfig;
+  gitDirectory: string;
+  log: RunLogContext;
+  logName: string;
+  language: Language;
+  paths: readonly string[];
+  promptTemplate?: ResolvedPromptTemplate;
+  /** Where this invocation is booked; omit to leave it unmeasured. */
+  metrics?: RunMetrics;
+  taskId?: string;
+  stage?: StageLabel;
+}): Promise<void> => {
+  const head = async () =>
+    (await git(options.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+  const snapshot = async (): Promise<Map<string, string>> => {
+    const status = await git(options.cwd, [
+      "status",
+      "--porcelain",
+      "--no-renames",
+      "-z",
+    ]);
+    return new Map(
+      status.stdout
+        .split("\0")
+        .filter(Boolean)
+        .map((entry) => [entry.slice(3), entry.slice(0, 2)]),
+    );
+  };
+  const startingHead = await head();
+  const before = await snapshot();
+  const result = await runAgent({
+    agent: resolveIntegrationModel(options.config).agent,
+    cwd: options.cwd,
+    prompt: mergerPrompt({
+      context: options.context,
+      agent: resolveIntegrationModel(options.config).agent,
+      language: options.language,
+      allowedPaths: options.paths,
+      ...(options.promptTemplate
+        ? { template: options.promptTemplate.content }
+        : {}),
+    }),
+    model: resolveIntegrationModel(options.config).model,
+    reasoning: options.config.MERGER_REASONING_EFFORT,
+    gitDirectory: options.gitDirectory,
+    log: options.log,
+    logName: options.logName,
+    idleTimeoutMinutes: options.config.IDLE_TIMEOUT_MINUTES,
+    isolationProvider: options.config.ISOLATION_PROVIDER,
+    excludedTools: options.config.EXCLUDED_TOOLS,
+    prefix: "merge",
+    language: options.language,
+  });
+  if (options.taskId !== undefined) {
+    recordAgentRun(options.metrics, {
+      taskId: options.taskId,
+      stage: options.stage ?? "merge",
+      agent: resolveIntegrationModel(options.config).agent,
+      model: resolveIntegrationModel(options.config).model,
+      result,
+    });
+  }
+  // The host branch must stay the delivered revision: unwind a commit the
+  // agent made despite instructions while keeping its tree intact.
+  if ((await head()) !== startingHead) {
+    await git(options.cwd, ["reset", "--mixed", startingHead]);
+  }
+  // Anything newly disturbed outside the conflicted paths is the agent
+  // overstepping into the operator's checkout: put it back regardless of how
+  // the resolution itself is judged.
+  const after = await snapshot();
+  const allowed = new Set(options.paths);
+  const strayTracked: string[] = [];
+  const strayUntracked: string[] = [];
+  for (const [path, state] of after) {
+    if (allowed.has(path) || before.get(path) === state) continue;
+    (state === "??" ? strayUntracked : strayTracked).push(path);
+  }
+  await Promise.all(
+    strayUntracked.map((path) =>
+      rm(join(options.cwd, path), { force: true, recursive: true }),
+    ),
+  );
+  if (strayTracked.length > 0) {
+    await gitResult(options.cwd, [
+      "restore",
+      "--source=HEAD",
+      "--staged",
+      "--worktree",
+      "--",
+      ...strayTracked,
+    ]);
+  }
+  if (result.exitCode !== 0 || result.status !== "completed") {
+    throw new Error(
+      localize(
+        options.language,
+        `Merger failed: ${result.summary}`,
+        `Агент слияния завершился с ошибкой: ${result.summary}`,
+      ),
+    );
+  }
+  const markers = await gitResult(options.cwd, [
+    "grep",
+    "-l",
+    "-e",
+    "^<<<<<<< ",
+    "--",
+    ...options.paths,
+  ]);
+  if (markers.exitCode === 0 && markers.stdout.trim() !== "") {
+    throw new Error(
+      localize(
+        options.language,
+        `Merger left conflict markers in: ${markers.stdout.trim().split("\n").join(", ")}`,
+        `Агент слияния оставил маркеры конфликта в: ${markers.stdout.trim().split("\n").join(", ")}`,
+      ),
+    );
+  }
+  // The conflicted pop left unmerged index entries behind; the resolution is
+  // plain uncommitted work, so settle the index back onto the delivered HEAD.
+  await gitResult(options.cwd, ["restore", "--staged", "--", ...options.paths]);
 };
