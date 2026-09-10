@@ -98,6 +98,7 @@ upstream, поэтому одинаково работают в LFI- и не-LFI
 lfi init
 lfi doctor
 lfi run [LFI-ID|N|N-M...]
+lfi run ID-СПЕКИ  # все задачи этой спецификации
 lfi run --dry-run
 lfi status [--all|--ready|--blocked|--completed]
 lfi logs

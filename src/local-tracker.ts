@@ -320,6 +320,30 @@ export const saveTrackerDocument = async (
   await writeFile(document.path, serializeTrackerDocument(document));
 };
 
+/**
+ * Resolves what the user selected into task identifiers. A selector naming a
+ * specification stands for the tasks that implement it, so a whole feature is
+ * asked for by its specification rather than by listing its tasks; anything
+ * else is taken as it was typed.
+ */
+export const expandSelectedIds = (
+  tracker: LocalTracker,
+  selectedIds: readonly string[],
+): Set<string> => {
+  const specIds = new Set(tracker.specs.map((spec) => spec.id));
+  const expanded = new Set<string>();
+  for (const id of selectedIds) {
+    if (!specIds.has(id)) {
+      expanded.add(id);
+      continue;
+    }
+    for (const task of tracker.tasks) {
+      if (task.spec === id) expanded.add(task.id);
+    }
+  }
+  return expanded;
+};
+
 export const runnableLocalTasks = (
   tracker: LocalTracker,
   selectedIds: readonly string[] = [],
@@ -329,9 +353,13 @@ export const runnableLocalTasks = (
       .filter((task) => task.status === "completed")
       .map((task) => task.id),
   );
-  const selected = new Set(selectedIds);
+  const selected = expandSelectedIds(tracker, selectedIds);
+  // An empty selection is asked for by typing nothing, never by naming a
+  // specification whose tasks do not exist yet: that names no task at all.
   const candidates = tracker.tasks.filter(
-    (task) => task.status === "ready" && (selected.size === 0 || selected.has(task.id)),
+    (task) =>
+      task.status === "ready" &&
+      (selectedIds.length === 0 || selected.has(task.id)),
   );
   const runnable = candidates.filter((task) =>
     task.blockedBy.every((id) => completed.has(id)),

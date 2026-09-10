@@ -93,6 +93,7 @@ const printHelp = (language: Language) => {
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
   lfi run [LFI-ID|N|N-M...] [--dry-run] [--archive-days N]
+           ID спецификации запускает все её задачи
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
@@ -105,6 +106,7 @@ Usage:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
   lfi run [LFI-ID|N|N-M...] [--dry-run] [--archive-days N]
+           a specification id runs every task of that specification
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
