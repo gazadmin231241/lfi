@@ -34,7 +34,7 @@ const trackerWithFeature = async (): Promise<string> => {
 
 test("a specification selector stands for the tasks that implement it", async () => {
   const tracker = await loadLocalTracker(await trackerWithFeature());
-  const plan = runnableLocalTasks(tracker, ["LFI-475"]);
+  const plan = runnableLocalTasks(tracker, [["LFI-475"]]);
   assert.deepEqual(plan.runnable.map((task) => task.id), ["LFI-476"]);
   assert.deepEqual(plan.blocked.map((task) => task.id), ["LFI-478"]);
 });
@@ -52,13 +52,13 @@ test("a specification without tasks selects nothing, never everything", async ()
     "Type: task\nBlocked by: None\nTier: light\n\nElsewhere.\n",
   );
   const tracker = await loadLocalTracker(scratch);
-  assert.deepEqual(runnableLocalTasks(tracker, ["LFI-1"]).runnable, []);
+  assert.deepEqual(runnableLocalTasks(tracker, [["LFI-1"]]).runnable, []);
 });
 
 test("naming tasks directly is unchanged", async () => {
   const tracker = await loadLocalTracker(await trackerWithFeature());
   assert.deepEqual(
-    runnableLocalTasks(tracker, ["LFI-500"]).runnable.map((task) => task.id),
+    runnableLocalTasks(tracker, [["LFI-500"]]).runnable.map((task) => task.id),
     ["LFI-500"],
   );
   assert.deepEqual(

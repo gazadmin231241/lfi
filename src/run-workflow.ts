@@ -18,7 +18,12 @@ import {
 import { localize, type Language } from "./i18n.js";
 import { integrateAttempts } from "./integration.js";
 import { configureLocalTrackerStorage } from "./local-setup.js";
-import { loadLocalTracker, runnableLocalTasks } from "./local-tracker.js";
+import {
+  loadLocalTracker,
+  runnableLocalTasks,
+  type LocalTracker,
+  type TrackerDocument,
+} from "./local-tracker.js";
 import { recordLocalCompletion } from "./local-run-state.js";
 import { createRunOutput, pruneExpiredRunLogs } from "./logs.js";
 import { isShutdownRequested } from "./process.js";
@@ -32,6 +37,7 @@ import { saveRunSummary } from "./run-history.js";
 import { createRunMetrics } from "./run-metrics.js";
 import { listWork } from "./run-source.js";
 import type { Attempt } from "./runner-types.js";
+import type { TaskSelection } from "./task-selector.js";
 import {
   checkpointTracker,
   ValidationFailure,
@@ -53,10 +59,22 @@ export const detectProviderLimitStop = (
     : undefined;
 };
 
+// What still holds a task back: its blockers, including any stage wait, that
+// the tracker does not yet record as done.
+const unfinishedBlockers = (
+  tracker: LocalTracker,
+  task: TrackerDocument,
+): string[] =>
+  task.blockedBy.filter(
+    (id) =>
+      tracker.tasks.find((candidate) => candidate.id === id)?.status !==
+      "completed",
+  );
+
 export const runLfi = async (
   cwd: string,
   language: Language,
-  selectedIds: readonly string[] = [],
+  selection: TaskSelection = [],
   // What this one run was told to do differently from the configuration it
   // otherwise reads. A threshold typed for a single run has to beat the key.
   overrides: { archiveDays?: number } = {},
@@ -105,15 +123,17 @@ export const runLfi = async (
   if (trackerArchive.archived.length > 0) {
     await checkpointTracker(cwd, "chore(lfi): archive closed tracker documents");
   }
-  if (selectedIds.length > 0) {
+  if (selection.length > 0) {
     const tracker = await loadLocalTracker(join(cwd, ".scratch"));
-    const blocked = runnableLocalTasks(tracker, selectedIds).blocked;
-    for (const task of blocked) {
-      const unfinished = task.blockedBy.filter(
-        (id) =>
-          tracker.tasks.find((candidate) => candidate.id === id)?.status !==
-          "completed",
-      );
+    const plan = runnableLocalTasks(tracker, selection);
+    // Waiting on work this same run carries is the plan, not a problem: only
+    // a task held back by something outside the selection is reported.
+    const carried = new Set(
+      [...plan.runnable, ...plan.blocked].map((task) => task.id),
+    );
+    for (const task of plan.blocked) {
+      const unfinished = unfinishedBlockers(tracker, task);
+      if (unfinished.every((id) => carried.has(id))) continue;
       startupErrors.push(
         localize(
           language,
@@ -190,7 +210,7 @@ export const runLfi = async (
   };
   try {
     for (let stage = 1; stage <= config.MAX_STAGES; stage++) {
-      const candidates = await listWork(cwd, completed, selectedIds);
+      const candidates = await listWork(cwd, completed, selection);
       // Selection reads the tracker from the working tree, so a document
       // written while the run is in flight can be selected here even though
       // startup never committed it. Task and integration worktrees branch from
@@ -414,14 +434,21 @@ export const runLfi = async (
         throw new Error(localize(language, "Interrupted", "Выполнение прервано"));
       }
     }
-    if (selectedIds.length > 0) {
+    if (selection.length > 0) {
       const tracker = await loadLocalTracker(join(cwd, ".scratch"));
-      for (const task of runnableLocalTasks(tracker, selectedIds).blocked) {
-        const unfinished = task.blockedBy.filter(
-          (id) =>
-            tracker.tasks.find((candidate) => candidate.id === id)?.status !==
-            "completed",
+      const plan = runnableLocalTasks(tracker, selection);
+      // Selected work the run never reached, typically a later stage left
+      // waiting when MAX_STAGES ran out, is unresolved rather than silently
+      // dropped: a run that skipped a stage it was asked for has not succeeded.
+      for (const task of plan.runnable) {
+        if (attempted.has(task.id) || completed.has(task.id)) continue;
+        attempted.set(
+          task.id,
+          localize(language, "not started", "не запускалась"),
         );
+      }
+      for (const task of plan.blocked) {
+        const unfinished = unfinishedBlockers(tracker, task);
         attempted.set(
           task.id,
           localize(

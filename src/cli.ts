@@ -92,8 +92,9 @@ const printHelp = (language: Language) => {
 Использование:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
-  lfi run [LFI-ID|N|N-M...] [--dry-run] [--archive-days N]
-           ID спецификации запускает все её задачи
+  lfi run [LFI-ID|N|N-M...] [then ...] [--dry-run] [--archive-days N]
+           ID спецификации запускает все её задачи;
+           then начинает следующий этап после завершения предыдущего
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]
@@ -105,8 +106,9 @@ const printHelp = (language: Language) => {
 Usage:
   lfi init [--lang en|ru] [--advanced] [--yes] [--model MODEL] [--reasoning EFFORT]
   lfi doctor
-  lfi run [LFI-ID|N|N-M...] [--dry-run] [--archive-days N]
-           a specification id runs every task of that specification
+  lfi run [LFI-ID|N|N-M...] [then ...] [--dry-run] [--archive-days N]
+           a specification id runs every task of that specification;
+           then starts the next stage once the previous one is done
   lfi status [--all|--ready|--blocked|--completed]
   lfi logs [LFI-ID]
   lfi logs prune [--all]

@@ -6,6 +6,7 @@ import {
 } from "./local-tracker.js";
 import { loadReconciledLocalTracker } from "./tracker-files.js";
 import type { WorkItem } from "./runner-types.js";
+import type { TaskSelection } from "./task-selector.js";
 import { readActiveTaskIds } from "./tracker-state.js";
 
 export const trackerDocumentToWorkItem = (
@@ -26,14 +27,14 @@ export const trackerDocumentToWorkItem = (
 export const listWork = async (
   cwd: string,
   completed: ReadonlySet<string>,
-  selectedIds: readonly string[],
+  selection: TaskSelection,
 ): Promise<WorkItem[]> => {
   const lfiRoot = join(cwd, ".lfi");
   const tracker = await loadReconciledLocalTracker(
     join(cwd, ".scratch"),
     await readActiveTaskIds(lfiRoot),
   );
-  return runnableLocalTasks(tracker, selectedIds).runnable
+  return runnableLocalTasks(tracker, selection).runnable
     .filter((task) => !completed.has(task.id))
     .map((task) => trackerDocumentToWorkItem(task));
 };

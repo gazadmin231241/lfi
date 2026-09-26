@@ -98,6 +98,7 @@ lfi init
 lfi doctor
 lfi run [LFI-ID|N|N-M...]
 lfi run SPEC-ID   # every task of that specification
+lfi run 616 then 607 610   # finish 616 before starting 607 and 610
 lfi run --dry-run
 lfi status [--all|--ready|--blocked|--completed]
 lfi logs
@@ -111,6 +112,11 @@ lfi skills update
 lfi dsh install|status
 lfi config language en|ru
 ```
+
+`then` splits a selection into stages: a stage starts only once every selected
+task of the stages before it is done, while tasks within a stage run in
+parallel as usual. A task keeps the earliest stage that names it, directly or
+through its specification.
 
 ## Configuration
 

@@ -6,6 +6,7 @@ import {
   isExecutionTier,
   type ExecutionTier,
 } from "./execution-tier.js";
+import type { TaskSelection } from "./task-selector.js";
 import {
   trackerMarkdownFiles,
   validateTrackerPlacement,
@@ -344,29 +345,61 @@ export const expandSelectedIds = (
   return expanded;
 };
 
+/**
+ * Selects the tasks a run may start now. Beyond each task's own `Blocked by:`,
+ * a task of a later stage waits for every selected task of the stages before
+ * it that is neither done nor cancelled. A task a specification and an earlier
+ * stage both select belongs to the earlier stage. The stage wait is reported
+ * on the blocked copies as extra blockers, so every report of what a task is
+ * waiting for reads it the same way; the tracker documents are never touched.
+ */
 export const runnableLocalTasks = (
   tracker: LocalTracker,
-  selectedIds: readonly string[] = [],
+  selection: TaskSelection = [],
 ): { runnable: TrackerDocument[]; blocked: TrackerDocument[] } => {
   const completed = new Set(
     tracker.tasks
       .filter((task) => task.status === "completed")
       .map((task) => task.id),
   );
-  const selected = expandSelectedIds(tracker, selectedIds);
+  const stageOf = new Map<string, number>();
+  selection.forEach((stage, index) => {
+    for (const id of expandSelectedIds(tracker, stage)) {
+      if (!stageOf.has(id)) stageOf.set(id, index);
+    }
+  });
   // An empty selection is asked for by typing nothing, never by naming a
   // specification whose tasks do not exist yet: that names no task at all.
   const candidates = tracker.tasks.filter(
     (task) =>
       task.status === "ready" &&
-      (selectedIds.length === 0 || selected.has(task.id)),
+      (selection.length === 0 || stageOf.has(task.id)),
   );
-  const runnable = candidates.filter((task) =>
-    task.blockedBy.every((id) => completed.has(id)),
-  );
-  const runnableIds = new Set(runnable.map((task) => task.id));
-  return {
-    runnable,
-    blocked: candidates.filter((task) => !runnableIds.has(task.id)),
+  const unfinishedEarlier = (task: TrackerDocument): string[] => {
+    const stage = stageOf.get(task.id) ?? 0;
+    return tracker.tasks
+      .filter(
+        (earlier) =>
+          // Done and cancelled work holds nothing back, and neither does a
+          // task outside the selection, which has no stage at all.
+          earlier.status === "ready" &&
+          (stageOf.get(earlier.id) ?? stage) < stage &&
+          !task.blockedBy.includes(earlier.id),
+      )
+      .sort((left, right) => left.number - right.number)
+      .map((earlier) => earlier.id);
   };
+  const runnable: TrackerDocument[] = [];
+  const blocked: TrackerDocument[] = [];
+  for (const task of candidates) {
+    const waitsFor = unfinishedEarlier(task);
+    if (waitsFor.length > 0) {
+      blocked.push({ ...task, blockedBy: [...task.blockedBy, ...waitsFor] });
+    } else if (task.blockedBy.every((id) => completed.has(id))) {
+      runnable.push(task);
+    } else {
+      blocked.push(task);
+    }
+  }
+  return { runnable, blocked };
 };

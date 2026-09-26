@@ -81,7 +81,7 @@ test("local dry-run selects the dependency frontier without GitHub", async () =>
   assert.deepEqual(plan.blocked.map((task) => task.id), ["LFI-3"]);
   assert.deepEqual(plan.blocked[0]?.blockedBy, ["LFI-2"]);
 
-  const selected = await dryRun(root, ["LFI-3"]);
+  const selected = await dryRun(root, [["LFI-3"]]);
   assert.deepEqual(selected.runnable, []);
   assert.deepEqual(selected.blocked.map((task) => task.id), ["LFI-3"]);
 });
@@ -423,7 +423,7 @@ exit 97
       path: blockerPath,
     }),
   );
-  assert.equal(await runLfi(root, "ru", ["LFI-2"]), 1);
+  assert.equal(await runLfi(root, "ru", [["LFI-2"]]), 1);
   assert.equal(
     await readFile(
       join(tasks, "[BLOCKED] LFI-2 — blocked.md"),
@@ -475,7 +475,7 @@ ${codexCompletionEvent("incomplete", "blocked")}
     failureTerminal.push(values.join(" "));
   };
   try {
-    assert.equal(await runLfi(root, "en", ["LFI-4"]), 1);
+    assert.equal(await runLfi(root, "en", [["LFI-4"]]), 1);
   } finally {
     console.log = originalLog;
     process.env.PATH = originalPath;
@@ -544,7 +544,7 @@ ${codexCompletionEvent("completed", "implemented")}
     validationTerminal.push(values.join(" "));
   };
   try {
-    assert.equal(await runLfi(root, "en", ["LFI-5"]), 1);
+    assert.equal(await runLfi(root, "en", [["LFI-5"]]), 1);
   } finally {
     console.log = originalLog;
     console.error = originalError;
