@@ -281,6 +281,11 @@ export interface AgentRunResult {
   totalInputTokens: number | undefined;
   /** Wall-clock time the agent process was running. */
   durationMs: number;
+  /**
+   * Everything the agent said, unredacted and in order. It stays in memory for
+   * callers that read a structured answer beside the completion block.
+   */
+  agentMessages: string;
 }
 
 const unavailableModelErrorByAgent: Record<AgentProvider, RegExp> = {
@@ -897,6 +902,7 @@ const runAgentInvocation = async (
       usage: usage.total(),
       totalInputTokens: totalInputTokens(usage.total()),
       durationMs,
+      agentMessages: agentMessages.join("\n"),
     };
   } finally {
     if (completionTimer) clearTimeout(completionTimer);

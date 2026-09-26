@@ -100,6 +100,7 @@ lfi run [LFI-ID|N|N-M...]
 lfi run SPEC-ID   # every task of that specification
 lfi run 616 then 607 610   # finish 616 before starting 607 and 610
 lfi run --dry-run
+lfi plan [LFI-ID|N|N-M...] [--yes]   # an agent proposes the stages
 lfi status [--all|--ready|--blocked|--completed]
 lfi logs
 lfi logs LFI-ID
@@ -117,6 +118,21 @@ lfi config language en|ru
 task of the stages before it is done, while tasks within a stage run in
 parallel as usual. A task keeps the earliest stage that names it, directly or
 through its specification.
+
+`lfi plan` asks an agent in which order to run the selected work — or all open
+work when nothing is named — and prints the stages, one sentence per unit on
+why it sits there, and the `lfi run … then …` command that carries them out. A
+unit is a whole specification, a task without one, or a task named on its own.
+Closed units are skipped; a single unit needs no agent. The agent runs at the
+`deep` tier inside LFI's isolation boundary, on a throwaway checkout of `HEAD`,
+and decides from the meaning of the specifications: what one introduces that
+another relies on, and what two of them both change. Its answer must name every
+unit once and keep every `Blocked by:` in order; an invalid answer gets one
+revision, and a second one — like a provider failure — ends with code 1 and no
+fallback plan. `y` at the prompt, or `--yes`, starts that run in the same
+process; anything else, or a non-interactive terminal, only prints it. The plan
+never changes the tracker and takes no run lock. `lfi logs plan` shows the
+agent session and the plan.
 
 ## Configuration
 

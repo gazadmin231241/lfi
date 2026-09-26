@@ -30,6 +30,7 @@ import { formatLogRuns, formatTaskLogSection, listLogRuns, readLatestTaskLog } f
 import { dryRun, runLfi } from "./runner.js";
 import { installSkills, listSkillStatus, SKILLS_COMMIT } from "./skills.js";
 import { requestShutdown } from "./process.js";
+import { planStages } from "./stage-plan.js";
 import { localStatusLines, type StatusFilter } from "./status.js";
 import { parseTaskSelectors } from "./task-selector.js";
 import { LFI_VERSION } from "./version.js";
@@ -95,8 +96,10 @@ const printHelp = (language: Language) => {
   lfi run [LFI-ID|N|N-M...] [then ...] [--dry-run] [--archive-days N]
            ID спецификации запускает все её задачи;
            then начинает следующий этап после завершения предыдущего
+  lfi plan [LFI-ID|N|N-M...] [--yes]
+           агент раскладывает работу по этапам и предлагает lfi run … then …
   lfi status [--all|--ready|--blocked|--completed]
-  lfi logs [LFI-ID]
+  lfi logs [LFI-ID|plan]
   lfi logs prune [--all]
   lfi skills install|list|doctor|update
   lfi dsh install|status
@@ -109,8 +112,10 @@ Usage:
   lfi run [LFI-ID|N|N-M...] [then ...] [--dry-run] [--archive-days N]
            a specification id runs every task of that specification;
            then starts the next stage once the previous one is done
+  lfi plan [LFI-ID|N|N-M...] [--yes]
+           an agent orders the work into stages and offers lfi run … then …
   lfi status [--all|--ready|--blocked|--completed]
-  lfi logs [LFI-ID]
+  lfi logs [LFI-ID|plan]
   lfi logs prune [--all]
   lfi skills install|list|doctor|update
   lfi dsh install|status
@@ -369,6 +374,27 @@ const main = async (): Promise<number> => {
       selected,
       archiveDays === undefined ? {} : { archiveDays },
     );
+  }
+  if (command === "plan") {
+    await requireConfig(language);
+    const stages = parseTaskSelectors(positional.slice(1));
+    if (stages.length > 1) {
+      throw new Error(
+        localize(
+          language,
+          "lfi plan decides the stages itself; name the work without then.",
+          "lfi plan сам решает, как разбить работу на этапы; назовите её без then.",
+        ),
+      );
+    }
+    return planStages({
+      cwd,
+      language,
+      selectedIds: stages.flat(),
+      yes: has("--yes"),
+      interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
+      run: (selection) => runLfi(cwd, language, selection),
+    });
   }
   if (command === "status") {
     await requireConfig(language);
