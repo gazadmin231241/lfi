@@ -416,14 +416,14 @@ test("curated models are indexed by route for dsh, while pi and dsh without rout
     "gpt-5.6-sol",
   ]);
   assert.deepEqual(getCuratedModels("claude"), [
-    "claude-opus-5",
-    "claude-sonnet-5",
-    "claude-fable-5",
-    "claude-haiku-4-5-20251001",
     "opus",
     "sonnet",
     "fable",
     "haiku",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5",
+    "claude-haiku-4-5-20251001",
   ]);
   assert.deepEqual(getCuratedModels("pi"), []);
   assert.deepEqual(getCuratedModels("dsh"), []);
@@ -765,7 +765,7 @@ test("all six bindings can be edited including merger and reviewer", () => {
   assert.equal(state.view, "agent");
   assert.equal(state.editingBinding, "merger");
 
-  // Select claude (cursor 2) -> claude-opus-5 (cursor 0) -> high (cursor 2)
+  // Select claude (cursor 2) -> first curated model (cursor 0) -> high (cursor 2)
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "down" });
   state = nextState(state, { name: "return" });
@@ -774,13 +774,14 @@ test("all six bindings can be edited including merger and reviewer", () => {
 
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "reasoning");
-  assert.equal(state.selectedModel, "claude-opus-5");
+  const firstClaudeModel = getCuratedModels("claude")[0];
+  assert.equal(state.selectedModel, firstClaudeModel);
 
   state = nextState(state, { name: "down" }); // medium
   state = nextState(state, { name: "down" }); // high
   state = nextState(state, { name: "return" });
   assert.equal(state.view, "main");
-  assert.equal(state.bindings.merger, "claude:claude-opus-5:high");
+  assert.equal(state.bindings.merger, `claude:${firstClaudeModel}:high`);
 
   // Edit reviewer (cursor 5)
   state = nextState(state, { name: "down" });

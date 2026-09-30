@@ -507,7 +507,7 @@ export const getCuratedRoutes = (agent: AgentProvider): readonly string[] =>
 /**
  * Fallback catalogs for CLIs that cannot enumerate their own models
  * (neither `codex` nor `claude` has a list command). Aliases are listed
- * alongside full ids because they keep pointing at the current release.
+ * ahead of full ids because they keep pointing at the current release.
  */
 const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
   codex: [
@@ -520,14 +520,14 @@ const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
     "gpt-5.3-codex-spark",
   ],
   claude: [
-    "claude-opus-5",
-    "claude-sonnet-5",
-    "claude-fable-5",
-    "claude-haiku-4-5-20251001",
     "opus",
     "sonnet",
     "fable",
     "haiku",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5",
+    "claude-haiku-4-5-20251001",
   ],
   pi: [],
   dsh: [],

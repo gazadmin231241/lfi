@@ -347,7 +347,7 @@ task tier to an agent, model, and reasoning level, falling back to
 `pi:openai/gpt-5.6:high`, `claude:sonnet:high`, or `dsh:deepseek-v4-pro:high`).
 The supported CLIs are `codex`, `pi`, `claude`, and `dsh`; the model part is
 passed to the CLI verbatim, so `claude` takes either an alias (`sonnet`,
-`opus`, `fable`) or a full model name (`claude-opus-5`), and `dsh` takes
+`opus`, `fable`, `haiku`) or a full model name (`claude-opus-5`), and `dsh` takes
 whatever model name the DeepSeek Harness accepts without LFI validating it
 against a catalog. `claude` and `dsh` support every reasoning level except
 `ultra`; `dsh` maps LFI's scale onto the harness's own `low`, `high`, and

@@ -355,7 +355,7 @@ default-ветку. При любой ошибке интеграции LFI со
 например `codex:gpt-5.6-sol:medium`, `pi:openai/gpt-5.6:high`,
 `claude:sonnet:high` или `dsh:deepseek-v4-pro:high`. Поддерживаются CLI
 `codex`, `pi`, `claude` и `dsh`; модель передаётся в CLI без изменений, поэтому
-`claude` принимает либо алиас (`sonnet`, `opus`, `fable`), либо полное имя
+`claude` принимает либо алиас (`sonnet`, `opus`, `fable`, `haiku`), либо полное имя
 модели (`claude-opus-5`), а `dsh` — любое имя модели, которое принимает
 DeepSeek Harness: LFI не сверяет его с каталогом. `claude` и `dsh`
 поддерживают все уровни reasoning, кроме `ultra`; `dsh` отображает шкалу LFI на
