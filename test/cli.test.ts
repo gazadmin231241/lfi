@@ -95,3 +95,57 @@ test("run takes --archive-days as a value and refuses a negative threshold", asy
   assert.equal(refused.exitCode, 1);
   assert.match(refused.stderr, /--archive-days/u);
 });
+
+test("id next reserves consecutive LFI IDs and check validates staged tracker changes", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "lfi-cli-id-check-"));
+  const git = async (...args: string[]) => {
+    const result = await runCommand("git", args, { cwd });
+    assert.equal(result.exitCode, 0, result.stderr);
+  };
+  await git("init", "-b", "main");
+  await git("config", "user.name", "LFI Test");
+  await git("config", "user.email", "lfi@example.test");
+  await mkdir(join(cwd, ".scratch"), { recursive: true });
+  await writeFile(
+    join(cwd, ".scratch", "[DONE] LFI-4 — seed.md"),
+    "Type: task\nBlocked by: None\nTier: light\n\nSeed.\n",
+  );
+  await git("add", ".");
+  await git("commit", "-m", "docs: seed");
+
+  const env = { ...process.env, XDG_CONFIG_HOME: cwd };
+
+  const single = await runCommand(tsxPath, [cliPath, "id", "next"], { cwd, env });
+  assert.equal(single.exitCode, 0, single.stderr);
+  assert.equal(single.stdout.trim(), "LFI-5");
+
+  const batch = await runCommand(tsxPath, [cliPath, "id", "next", "3"], { cwd, env });
+  assert.equal(batch.exitCode, 0, batch.stderr);
+  assert.deepEqual(batch.stdout.trim().split("\n"), ["LFI-6", "LFI-7", "LFI-8"]);
+
+  const invalidCount = await runCommand(tsxPath, [cliPath, "id", "next", "0"], { cwd, env });
+  assert.equal(invalidCount.exitCode, 1);
+
+  const negativeCount = await runCommand(tsxPath, [cliPath, "id", "next", "-3"], { cwd, env });
+  assert.equal(negativeCount.exitCode, 1);
+
+  // Stage a valid new doc using one of the allocated IDs.
+  await writeFile(
+    join(cwd, ".scratch", "[READY] LFI-5 — valid.md"),
+    "Type: task\nBlocked by: None\nTier: light\n\nValid.\n",
+  );
+  await git("add", ".scratch");
+  const validCheck = await runCommand(tsxPath, [cliPath, "--lang", "en", "check", "--staged"], { cwd, env });
+  assert.equal(validCheck.exitCode, 0, validCheck.stderr);
+
+  // Stage a duplicate ID colliding with LFI-4.
+  await writeFile(
+    join(cwd, ".scratch", "[READY] LFI-4 — duplicate.md"),
+    "Type: task\nBlocked by: None\nTier: light\n\nDuplicate.\n",
+  );
+  await git("add", ".scratch");
+  const badCheck = await runCommand(tsxPath, [cliPath, "--lang", "ru", "check", "--staged"], { cwd, env });
+  assert.equal(badCheck.exitCode, 1);
+  assert.match(badCheck.stderr, /LFI-4/u);
+  assert.match(badCheck.stderr, /lfi id next/u);
+});

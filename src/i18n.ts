@@ -60,16 +60,17 @@ export const resolveLanguage = async (
   requested?: string,
   interactive = process.stdin.isTTY === true,
   askAgain = false,
+  persist = true,
 ): Promise<Language> => {
   if (requested === "en" || requested === "ru") {
-    await saveLanguage(requested);
+    if (persist) await saveLanguage(requested);
     return requested;
   }
   const stored = await loadLanguage();
   if (stored && !askAgain) return stored;
   if (!interactive) return detectLanguage();
   const language = await chooseLanguage(stored ?? detectLanguage());
-  await saveLanguage(language);
+  if (persist) await saveLanguage(language);
   return language;
 };
 

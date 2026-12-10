@@ -17,6 +17,7 @@ import {
   trackerDisplayState,
   trackerStatusPrefix,
 } from "./tracker-state.js";
+import { assertNoArchiveIdCollisions } from "./tracker-ids.js";
 
 export const trackerTitleSlug = (title: string): string =>
   title
@@ -161,6 +162,7 @@ export const loadReconciledLocalTracker = async (
   const tracker = await loadLocalTracker(trackerRoot, {
     allowPlacementDrift: true,
   });
+  await assertNoArchiveIdCollisions(trackerRoot, tracker.documents);
   await reconcileTrackerFilenames(tracker, active);
   return loadLocalTracker(trackerRoot);
 };

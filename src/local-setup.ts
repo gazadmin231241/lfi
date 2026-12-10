@@ -140,8 +140,12 @@ Every tracker document uses the filename
 \`[STATUS] LFI-N — <slug>.md\`. \`[SPEC]\`, \`[READY]\`, \`[RUNNING]\`,
 \`[BLOCKED]\`, and \`[DONE]\` are the status values; this filename is the only
 place status is recorded. \`LFI-N\` is the stable, repository-wide identifier,
-allocated monotonically even across identifiers found only in Git history. LFI
-renames a document when its status changes.
+allocated monotonically even across identifiers found only in Git history. Never
+invent or hand-calculate \`LFI-N\`: always allocate one or more consecutive IDs
+with \`lfi id next [N]\` (which checks \`.scratch/\`, \`.scratch/archive/\`, Git
+history, and holds a 30-minute reservation across parallel sessions). Run
+\`lfi check\` (or \`lfi check --staged\` before committing) to verify format,
+placement, and ID uniqueness. LFI renames a document when its status changes.
 
 ## Language
 
@@ -201,8 +205,13 @@ ${TRACKER_CONTRACT_MARKER}
 \`[STATUS] LFI-N — <slug>.md\`. \`[SPEC]\`, \`[READY]\`, \`[RUNNING]\`,
 \`[BLOCKED]\` и \`[DONE]\` — значения статуса; статус записывается только в имени
 файла. \`LFI-N\` — стабильный идентификатор в масштабе репозитория, который
-монотонно выделяется с учётом ID, встречающихся только в истории Git. При
-смене статуса LFI переименовывает документ.
+монотонно выделяется с учётом архива и истории Git. Никогда не придумывай и не
+вычисляй номер \`LFI-N\` вручную: всегда запрашивай один или несколько номеров
+подряд командой \`lfi id next [N]\` (она проверяет \`.scratch/\`,
+\`.scratch/archive/\`, историю Git и бронирует выданные номера на 30 минут для
+защиты параллельных чатов). Для проверки формата, расположения и отсутствия
+дубликатов используется \`lfi check\` (или \`lfi check --staged\` перед коммитом).
+При смене статуса LFI переименовывает документ.
 
 ## Язык
 

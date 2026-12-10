@@ -33,6 +33,7 @@ import { requestShutdown } from "./process.js";
 import { planStages } from "./stage-plan.js";
 import { localStatusLines, type StatusFilter } from "./status.js";
 import { parseTaskSelectors } from "./task-selector.js";
+import { allocateLfiIds, checkTracker } from "./tracker-ids.js";
 import { LFI_VERSION } from "./version.js";
 
 const args = process.argv.slice(2);
@@ -99,6 +100,8 @@ const printHelp = (language: Language) => {
   lfi plan [LFI-ID|N|N-M...] [--yes]
            агент раскладывает работу по этапам и предлагает lfi run … then …
   lfi status [--all|--ready|--blocked|--completed]
+  lfi id next [N]
+  lfi check [--staged]
   lfi logs [LFI-ID|plan]
   lfi logs prune [--all]
   lfi skills install|list|doctor|update
@@ -115,6 +118,8 @@ Usage:
   lfi plan [LFI-ID|N|N-M...] [--yes]
            an agent orders the work into stages and offers lfi run … then …
   lfi status [--all|--ready|--blocked|--completed]
+  lfi id next [N]
+  lfi check [--staged]
   lfi logs [LFI-ID|plan]
   lfi logs prune [--all]
   lfi skills install|list|doctor|update
@@ -238,6 +243,7 @@ const main = async (): Promise<number> => {
     }
   }
   const command = positional[0];
+  const nonInteractiveCommand = command === "id" || command === "check";
   // Only a first-time `lfi init` asks for the language up front; an initialized
   // project offers it as one entry in the project menu instead.
   const alreadyInitialized = await access(join(cwd, ".lfi", "config.env")).then(
@@ -246,8 +252,9 @@ const main = async (): Promise<number> => {
   );
   const language = await resolveLanguage(
     option("--lang"),
-    process.stdin.isTTY,
+    nonInteractiveCommand ? false : process.stdin.isTTY,
     command === "init" && !has("--yes") && !alreadyInitialized,
+    !nonInteractiveCommand,
   );
   if (!command || command === "--help" || command === "-h") {
     printHelp(language);
@@ -414,6 +421,84 @@ const main = async (): Promise<number> => {
         })
       ).join("\n") || localize(language, "No local tasks.", "Локальных задач нет."),
     );
+    return 0;
+  }
+  if (command === "id") {
+    if (positional[1] !== "next") {
+      throw new Error(
+        localize(
+          language,
+          "Usage: lfi id next [N]",
+          "Использование: lfi id next [N]",
+        ),
+      );
+    }
+    const nextArgs: string[] = [];
+    let afterNext = false;
+    for (let index = 0; index < args.length; index++) {
+      const argument = args[index]!;
+      if (valueOptions.has(argument)) {
+        index++;
+        continue;
+      }
+      if (!afterNext) {
+        if (argument === "next") afterNext = true;
+        continue;
+      }
+      nextArgs.push(argument);
+    }
+    if (nextArgs.length > 1) {
+      throw new Error(
+        localize(
+          language,
+          "Usage: lfi id next [N]",
+          "Использование: lfi id next [N]",
+        ),
+      );
+    }
+    const rawCount = nextArgs[0];
+    const count =
+      rawCount === undefined
+        ? 1
+        : /^\d+$/u.test(rawCount)
+          ? Number(rawCount)
+          : Number.NaN;
+    const allocated = await allocateLfiIds(cwd, {
+      count,
+      language,
+    });
+    console.log(allocated.ids.join("\n"));
+    return 0;
+  }
+  if (command === "check") {
+    const result = await checkTracker(cwd, {
+      staged: has("--staged"),
+      language,
+    });
+    if (!result.ok) {
+      for (const issue of result.issues) {
+        console.error(`✗ ${issue.message}`);
+      }
+      if (result.nextAvailableId) {
+        console.error(
+          localize(
+            language,
+            `Next available ID: ${result.nextAvailableId} (run \`lfi id next\` to reserve)`,
+            `Следующий свободный номер: ${result.nextAvailableId} (выполните \`lfi id next\` для брони)`,
+          ),
+        );
+      }
+      return 1;
+    }
+    if (!has("--staged")) {
+      console.log(
+        localize(
+          language,
+          `✓ Tracker OK (${result.checkedFiles} document(s) checked)`,
+          `✓ Трекер в порядке (проверено документов: ${result.checkedFiles})`,
+        ),
+      );
+    }
     return 0;
   }
   if (command === "logs") {
