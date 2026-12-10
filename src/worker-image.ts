@@ -42,7 +42,8 @@ export const deriveWorkerImageTag = (projectRoot: string): string => {
   return `lfi-worker-${project}-${digest(absoluteRoot).slice(0, 12)}`;
 };
 
-const agentPackage: Record<AgentProvider, string> = {
+// Antigravity uses a standalone host binary. LFI runs it through local isolation.
+const agentPackage: Record<Exclude<AgentProvider, "agy">, string> = {
   codex: "@openai/codex",
   pi: "@mariozechner/pi-coding-agent",
   claude: "@anthropic-ai/claude-code",
@@ -53,7 +54,10 @@ const agentPackage: Record<AgentProvider, string> = {
 export const generateWorkerImageLayer = (
   agents: ReadonlySet<AgentProvider>,
 ): string => {
-  const packages = [...agents].sort().map((agent) => agentPackage[agent]);
+  const packages = [...agents]
+    .sort()
+    .filter((agent) => agent !== "agy")
+    .map((agent) => agentPackage[agent]);
   const install = packages.length > 0
     ? `RUN npm install --global ${packages.join(" ")}\n`
     : "";

@@ -19,6 +19,7 @@ test("tracker loads marker lines from a document tree and offers only tasks", as
     ["[READY] LFI-4 — research-question.md", "Type: research\nBlocked by: None\n\nInvestigate.\n"],
     ["[READY] LFI-5 — prototype.md", "Type: prototype\nBlocked by: None\n\nPrototype.\n"],
     ["[READY] LFI-6 — grilling.md", "Type: grilling\nBlocked by: None\n\nStress-test.\n"],
+    ["[BLOCKED] LFI-7 — browser-check.md", "Type: check\nBlocked by: LFI-2\n\nClick through it.\n"],
   ] as const;
   for (const [filename, source] of documents) {
     await writeFile(join(scratch, filename), source);
@@ -55,6 +56,8 @@ test("tracker loads marker lines from a document tree and offers only tasks", as
   assert.equal(tracker.documents.some((document) => document.id === "LFI-99"), false);
   assert.deepEqual(tracker.specs.map((document) => document.id), ["LFI-3"]);
   assert.deepEqual(runnableLocalTasks(tracker).runnable.map((document) => document.id), ["LFI-2"]);
+  assert.equal(tracker.documents.find((document) => document.id === "LFI-7")?.type, "check");
+  assert.equal(tracker.tasks.some((document) => document.id === "LFI-7"), false);
 
   const researchPath = join(scratch, "[READY] LFI-4 — research-question.md");
   await writeFile(

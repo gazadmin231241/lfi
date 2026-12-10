@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { sep } from "node:path";
 
 import { localize, pluralizeRu, type Language } from "./i18n.js";
 
@@ -52,6 +53,41 @@ const shortenPaths = (line: string, root: string | undefined): string => {
 
 const withTrailingSlash = (path: string): string =>
   path.endsWith("/") ? path : `${path}/`;
+
+export interface FileToolInvocation {
+  name: string;
+  path: string | undefined;
+  range: string | undefined;
+  query: string | undefined;
+}
+
+const relativeToolPath = (path: string, root: string): string => {
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  if (path === root || path === prefix) return ".";
+  if (path.startsWith(prefix)) return path.slice(prefix.length);
+  const home = homedir() + sep;
+  return path.startsWith(home) ? `~${sep}${path.slice(home.length)}` : path;
+};
+
+/** Reserve terminal space for the location before shortening a search query. */
+export const formatFileToolInvocation = (
+  { name, path, range, query }: FileToolInvocation,
+  root?: string,
+): string => {
+  const location = path ? (root === undefined ? path : relativeToolPath(path, root)) + (range ?? "") : "";
+  const escapedLocation = location.replace(/[\u0000-\u001f\u007f]/gu, (character) =>
+    JSON.stringify(character).slice(1, -1),
+  );
+  let shownQuery = query;
+  if (root !== undefined && query !== undefined) {
+    const queryLimit = Math.max(1, terminalLineLimit - [...name].length - [...escapedLocation].length - 4);
+    const characters = [...query];
+    if (characters.length > queryLimit) shownQuery = characters.slice(0, queryLimit - 1).join("") + "…";
+  }
+  return [name, shownQuery === undefined ? "" : JSON.stringify(shownQuery), escapedLocation]
+    .filter(Boolean)
+    .join(" ");
+};
 
 const unquote = (path: string): string =>
   /^(['"]).*\1$/u.test(path) ? path.slice(1, -1) : path;

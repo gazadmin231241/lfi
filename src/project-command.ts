@@ -16,6 +16,8 @@ export const runProjectCommand = async (options: {
   isolationProvider: IsolationProvider;
   agent?: AgentProvider;
   session?: IsolationSession;
+  onStdoutLine?: (line: string) => void;
+  onStderrLine?: (line: string) => void;
 }): Promise<CommandResult> => {
   const run = async (session: IsolationSession): Promise<CommandResult> => {
     return await session.run({
@@ -23,8 +25,8 @@ export const runProjectCommand = async (options: {
       args: ["-lc", options.command],
       input: "",
       idleTimeoutMs: 0,
-      onStdoutLine: () => undefined,
-      onStderrLine: () => undefined,
+      onStdoutLine: options.onStdoutLine ?? (() => undefined),
+      onStderrLine: options.onStderrLine ?? (() => undefined),
       environment: process.env,
     });
   };

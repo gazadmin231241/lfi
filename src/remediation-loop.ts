@@ -188,7 +188,7 @@ export const runRemediationRounds = async (options: {
       excludedTools: options.config.EXCLUDED_TOOLS,
       prefix: `${key}:verification`,
       language: options.language,
-      session: options.session,
+      ...(options.verifier.agent === options.worker.agent ? { session: options.session } : {}),
       writableDirectories: [options.log.directory],
     });
     options.providerLimit.observe(verification);

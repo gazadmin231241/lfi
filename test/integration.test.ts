@@ -9,7 +9,8 @@ import { integrateAttempts } from "../src/integration.js";
 import { runCommand } from "../src/process.js";
 import { mergeWithAgent } from "../src/runner-support.js";
 import { codexCompletionEvent } from "./helpers/agent-events.js";
-import { fakeIsolationExecutable, useFixtureSkillRoot } from "./support.js";
+import { resolveIsolationMechanism } from "../src/isolation-provider.js";
+import { installFakeIsolation, useFixtureSkillRoot } from "./support.js";
 
 // Prompt rendering inlines skill bodies, so stock templates need a skill root
 // that does not depend on what this machine has installed.
@@ -27,12 +28,8 @@ const conflictedRepository = async (
     join(tools, "codex"),
     `#!/bin/sh\n${codexBody}\n${codexCompletionEvent("completed", "resolved")}\n`,
   );
-  await writeFile(
-    join(tools, "bwrap"),
-    fakeIsolationExecutable(join(logs, "isolation-calls")),
-  );
+  await installFakeIsolation(tools, join(logs, "isolation-calls"));
   await chmod(join(tools, "codex"), 0o755);
-  await chmod(join(tools, "bwrap"), 0o755);
   const git = async (...args: string[]) => {
     const result = await runCommand("git", args, { cwd: root });
     assert.equal(result.exitCode, 0, result.stderr);
@@ -125,7 +122,9 @@ test("successful merge repair is committed by LFI after the agent resolves it", 
   assert.equal(subject.stdout.trim(), "chore(lfi): resolve integration");
   assert.match(
     await readFile(join(fixture.logs, "isolation-calls"), "utf8"),
-    /\|.*-- codex .*--sandbox workspace-write .*--add-dir/u,
+    resolveIsolationMechanism("local") === "seatbelt"
+      ? /\|[\s\S]*?-- codex [\s\S]*?--sandbox danger-full-access [\s\S]*?--add-dir/u
+      : /\|[\s\S]*?-- codex [\s\S]*?--sandbox workspace-write [\s\S]*?--add-dir/u,
   );
 });
 
@@ -189,10 +188,7 @@ test("merger execution in the integration worktree passes through isolation", as
   await mkdir(worktreesRoot, { recursive: true });
   await mkdir(logs, { recursive: true });
   await mkdir(tools);
-  await writeFile(
-    join(tools, "bwrap"),
-    fakeIsolationExecutable(isolationCalls),
-  );
+  await installFakeIsolation(tools, isolationCalls);
   await writeFile(
     join(tools, "codex"),
     `#!/bin/sh
@@ -202,7 +198,6 @@ git commit -m 'agent: resolve integration worktree conflict'
 ${codexCompletionEvent("completed", "resolved")}
 `,
   );
-  await chmod(join(tools, "bwrap"), 0o755);
   await chmod(join(tools, "codex"), 0o755);
   const git = async (...args: string[]) => {
     const result = await runCommand("git", args, { cwd: root });
@@ -282,7 +277,7 @@ ${codexCompletionEvent("completed", "resolved")}
 
   assert.match(
     await readFile(isolationCalls, "utf8"),
-    /worktrees\/integration-isolated-merger-1\|.*-- codex /u,
+    /worktrees\/integration-isolated-merger-1\|[\s\S]*?-- codex /u,
   );
   assert.equal(await readFile(join(root, "conflict.txt"), "utf8"), "agent resolution\n");
 });

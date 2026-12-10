@@ -13,7 +13,7 @@ import {
   isCompletedLocalTaskPath,
   localCompletionCommitSubject,
 } from "./local-run-state.js";
-import type { RunLogContext } from "./logs.js";
+import { openRunLogStream, type RunLogContext } from "./logs.js";
 import type { PromptTemplates } from "./prompts.js";
 import { type RunMetrics } from "./run-metrics.js";
 import type { Attempt } from "./runner-types.js";
@@ -35,7 +35,9 @@ import {
   mergeWithAgent,
   validateIntegration,
   ValidationFailure,
+  type IntegrationPhaseEvent,
   type ValidationDiagnostic,
+  type ValidationPhase,
 } from "./runner-support.js";
 
 const formatValidationDiagnostic = (
@@ -123,7 +125,7 @@ export const integrateAttempts = async (options: {
   gitDirectory: string;
   language: Language;
   promptTemplates?: PromptTemplates;
-  onValidationStarted?: () => void;
+  onPhase?: (event: IntegrationPhaseEvent) => void;
   /** Where the integration's agent invocations are booked. */
   metrics?: RunMetrics;
   beforeDelivery: (cwd: string) => Promise<void>;
@@ -141,15 +143,53 @@ export const integrateAttempts = async (options: {
   // Combined validation belongs to no single task, so its repairs are booked
   // against the integration itself rather than an arbitrary task of the batch.
   const integrationTaskId = "integration";
-  const integration = await createIntegrationWorktree({
-    repoRoot: options.cwd,
-    worktreesRoot: options.worktreesRoot,
-    baseRef: options.baseRef,
-    runId: `${options.runId}-${options.log.iteration}`,
-    setupCommand: options.config.WORKTREE_SETUP_COMMAND,
-    gitDirectory: options.gitDirectory,
-    isolationProvider: options.config.ISOLATION_PROVIDER,
-  });
+  const createLoggedIntegrationWorktree = async (
+    phase: ValidationPhase,
+    runId: string,
+  ) => {
+    const setupCommand = options.config.WORKTREE_SETUP_COMMAND;
+    if (!setupCommand) {
+      return await createIntegrationWorktree({
+        repoRoot: options.cwd,
+        worktreesRoot: options.worktreesRoot,
+        baseRef: options.baseRef,
+        runId,
+        setupCommand,
+        gitDirectory: options.gitDirectory,
+        isolationProvider: options.config.ISOLATION_PROVIDER,
+      });
+    }
+    if (phase === "combined") {
+      options.onPhase?.({ kind: "worktree-setup", phase });
+    }
+    const stream = await openRunLogStream(options.log, "integration", [
+      `phase=${phase}; step=worktree-setup`,
+      `$ ${setupCommand}`,
+    ]);
+    let failed = false;
+    try {
+      return await createIntegrationWorktree({
+        repoRoot: options.cwd,
+        worktreesRoot: options.worktreesRoot,
+        baseRef: options.baseRef,
+        runId,
+        setupCommand,
+        gitDirectory: options.gitDirectory,
+        isolationProvider: options.config.ISOLATION_PROVIDER,
+        onStdoutLine: (line) => stream.writeLine(line),
+        onStderrLine: (line) => stream.writeLine(line),
+      });
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      await stream.close([`exit=${failed ? 1 : 0}`]);
+    }
+  };
+  const integration = await createLoggedIntegrationWorktree(
+    "combined",
+    `${options.runId}-${options.log.iteration}`,
+  );
   let preserveIntegration = false;
   try {
     for (const attempt of options.attempts) {
@@ -176,7 +216,6 @@ export const integrateAttempts = async (options: {
         });
       }
     }
-    options.onValidationStarted?.();
     const integratedPaths = (
       await git(integration.path, [
         "diff",
@@ -204,16 +243,13 @@ export const integrateAttempts = async (options: {
           log: options.log,
           phase: "combined",
           session,
+          ...(options.onPhase ? { onPhase: options.onPhase } : {}),
           diagnose: async () => {
-            const baseline = await createIntegrationWorktree({
-              repoRoot: options.cwd,
-              worktreesRoot: options.worktreesRoot,
-              baseRef: options.baseRef,
-              runId: `${options.runId}-${options.log.iteration}-baseline`,
-              setupCommand: options.config.WORKTREE_SETUP_COMMAND,
-              gitDirectory: options.gitDirectory,
-              isolationProvider: options.config.ISOLATION_PROVIDER,
-            });
+            options.onPhase?.({ kind: "baseline-start" });
+            const baseline = await createLoggedIntegrationWorktree(
+              "baseline",
+              `${options.runId}-${options.log.iteration}-baseline`,
+            );
             try {
               try {
                 await withIntegrationSession(
@@ -232,6 +268,7 @@ export const integrateAttempts = async (options: {
                       log: options.log,
                       phase: "baseline",
                       session: baselineSession,
+                      ...(options.onPhase ? { onPhase: options.onPhase } : {}),
                       repair: async () => undefined,
                     }),
                 );
@@ -303,6 +340,7 @@ export const integrateAttempts = async (options: {
           ? { promptTemplates: options.promptTemplates }
           : {}),
         ...(options.metrics ? { metrics: options.metrics } : {}),
+        ...(options.onPhase ? { onPhase: options.onPhase } : {}),
         taskId: integrationTaskId,
       });
       await logRelocation(options.log, relocation);

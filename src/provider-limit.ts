@@ -26,6 +26,10 @@ const rateLimitHit = /rate[- ]?limit(?:ed)?\s*(?:reached|exceeded)\b/.source;
 const tooManyRequests = /\btoo many requests\b/.source;
 
 const providerLimitErrorByAgent: Record<AgentProvider, RegExp> = {
+  agy: new RegExp(
+    `(?:quota exceeded|${rateLimitHit}|${tooManyRequests}|${httpTooManyRequests})`,
+    "iu",
+  ),
   claude: new RegExp(
     `(?:you.?ve hit your (?:\\w+[\\s-]+)*(?:usage|session|rate)?\\s*limit|claude\\.ai usage limit|${rateLimitHit}|${tooManyRequests}|${httpTooManyRequests})`,
     "iu",

@@ -1,26 +1,46 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import {
   openIsolationSession,
+  resolveIsolationMechanism,
 } from "../src/isolation-provider.js";
 import { runCommand, runCommandLines } from "../src/process.js";
 
+/**
+ * The boundary's promises are written once and executed against whichever
+ * mechanism the platform supplies, so that `local` is one promise rather than
+ * two implementations sharing a name. A mechanism whose prerequisite is absent
+ * skips instead of failing.
+ */
+const mechanism = resolveIsolationMechanism("local");
+
 test(
-  "local boundary runs a linked worktree with writable Git metadata and network",
-  { skip: process.platform !== "linux" },
+  "the local boundary runs a linked worktree with writable Git metadata, unreachable credentials, and network",
+  { skip: mechanism === "none" || !["linux", "darwin"].includes(process.platform) },
   async () => {
     const root = await mkdtemp(join(process.cwd(), ".lfi-real-isolation-"));
     const repository = join(root, "repository");
     const worktree = join(root, "task-worktree");
     const outside = join(root, "outside.txt");
-    const deviceMarker = `/dev/shm/lfi-isolation-${process.pid}`;
+    // The credentials are placed in a home of the test's own, so that the
+    // assertion is about the boundary rather than about the machine it runs on.
+    const homeDirectory = join(root, "home");
+    const sshKey = join(homeDirectory, ".ssh", "id_boundary_test");
+    const gitCredentials = join(homeDirectory, ".git-credentials");
+    // Namespace isolation is bubblewrap's alone: Seatbelt cannot replace /dev,
+    // so this marker is only expected to disappear under the Linux mechanism.
+    const deviceMarker = mechanism === "bubblewrap"
+      ? `/dev/shm/lfi-isolation-${process.pid}`
+      : undefined;
     await mkdir(repository);
+    await mkdir(join(homeDirectory, ".ssh"), { recursive: true });
     await writeFile(outside, "host\n");
-    await writeFile(deviceMarker, "host device\n");
+    await writeFile(sshKey, "code-host-test-value\n");
+    await writeFile(gitCredentials, "https://code-host-test-value@example.test\n");
+    if (deviceMarker) await writeFile(deviceMarker, "host device\n");
     const git = async (...args: string[]) => {
       const result = await runCommand("git", args, { cwd: repository });
       assert.equal(result.exitCode, 0, result.stderr);
@@ -44,7 +64,7 @@ test(
         agent: "codex",
         worktree,
         gitDirectory,
-        homeDirectory: homedir(),
+        homeDirectory,
         environment: {
           ...process.env,
           GH_TOKEN: "code-host-test-value",
@@ -65,11 +85,13 @@ printf 'git metadata write' | git hash-object -w --stdin >/dev/null
 git add boundary-written.txt
 git commit -m 'test: commit through isolation boundary' >/dev/null
 if printf 'outside write\n' 2>/dev/null > '${outside}'; then exit 41; fi
-test ! -e '${deviceMarker}'
+${deviceMarker ? `test ! -e '${deviceMarker}'` : ":"}
+if cat '${sshKey}' 2>/dev/null | grep -q code-host-test-value; then exit 42; fi
+if cat '${gitCredentials}' 2>/dev/null | grep -q code-host-test-value; then exit 43; fi
 test -z "\${GH_TOKEN-}"
 test -z "\${GIT_CONFIG_PARAMETERS-}"
 test -z "$(git config --get remote.origin.url || true)"
-getent hosts registry.npmjs.org >/dev/null
+'${process.execPath}' -e 'require("dns").promises.lookup("registry.npmjs.org").then(()=>{},()=>process.exit(44))'
 printf 'boundary-ok\n'`,
           ],
           input: "",
@@ -87,7 +109,7 @@ printf 'boundary-ok\n'`,
         env: invocation.environment,
       });
 
-      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(result.exitCode, 0, `${result.stderr}${lines.join("\n")}`);
       assert.deepEqual(lines, ["boundary-ok"]);
       assert.equal(
         await readFile(join(worktree, "boundary-written.txt"), "utf8"),
@@ -101,7 +123,7 @@ printf 'boundary-ok\n'`,
       assert.equal(await readFile(outside, "utf8"), "host\n");
       await isolation.close();
     } finally {
-      await rm(deviceMarker, { force: true });
+      if (deviceMarker) await rm(deviceMarker, { force: true });
       await rm(root, { recursive: true, force: true });
     }
   },

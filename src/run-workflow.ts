@@ -32,7 +32,7 @@ import {
   loadPromptTemplates,
   validatePromptTemplates,
 } from "./prompts.js";
-import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printTrackerArchive, printValidationDisabled, printValidationStarted, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
+import { printDefaultBranchPushed, printDefaultBranchReconciled, printIntegrationCompleted, printIntegrationFailed, printIntegrationPhase, printIntegrationStarted, printIteration, printIterationHeaderClosed, printPushNote, printRunSummary, printTrackerArchive, printValidationDisabled, printWorkFinished, printWorkStarted, printWorktreePreserved, reportProviderLimitStop, reportUnavailableModelSkip } from "./run-display.js";
 import { saveRunSummary } from "./run-history.js";
 import { createRunMetrics } from "./run-metrics.js";
 import { listWork } from "./run-source.js";
@@ -67,7 +67,7 @@ const unfinishedBlockers = (
 ): string[] =>
   task.blockedBy.filter(
     (id) =>
-      tracker.tasks.find((candidate) => candidate.id === id)?.status !==
+      tracker.documents.find((candidate) => candidate.id === id)?.status !==
       "completed",
   );
 
@@ -375,8 +375,8 @@ export const runLfi = async (
           language,
           promptTemplates,
           metrics,
-          onValidationStarted: () => {
-            if (config.VALIDATE_COMMAND) printValidationStarted(output, language);
+          onPhase: (event) => {
+            printIntegrationPhase(output, language, event);
           },
           beforeDelivery: (integrationPath) =>
             recordLocalCompletion(integrationPath, accepted),

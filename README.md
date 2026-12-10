@@ -15,8 +15,8 @@ GitHub hosts the repository and receives validated code.
 - Git
 - [GitHub CLI](https://cli.github.com/) authenticated with `gh auth login`
 - at least one configured agent: [Codex CLI](https://developers.openai.com/codex/cli/)
-  authenticated with `codex login`, or Pi authenticated for its configured
-  provider
+  authenticated with `codex login`, Pi authenticated for its configured
+  provider, or [Antigravity CLI](#google-antigravity-agy) signed in to Google
 - pnpm for building/linking LFI from source
 
 ## Install from source
@@ -71,8 +71,9 @@ Each specification has its own directory: its specification document is at the
 root and its tasks are in `issues/`. Tasks without a specification sit directly
 at `.scratch/`. LFI preserves the directory slug chosen when the specification
 is created, including when the specification document is renamed. The
-directory's completion mark is LFI's own: once a feature has tasks and every one
-of them is done or cancelled, the directory reads
+directory's completion mark is LFI's own: once a feature has tasks and every
+document in its `issues/`, manual checks included, is done or cancelled, the
+directory reads
 `[DONE <first>-<last>] <slug>`, spanning the identifiers it holds, and the mark
 comes off again as soon as open work returns. When `TRACKER_ARCHIVE_DAYS` is
 set, LFI moves closed standalone documents and completed feature directories
@@ -87,7 +88,7 @@ LFI updates their exact relative file links whenever a status rename occurs.
 
 Task status output uses `[READY]`, `[RUNNING]`, `[BLOCKED]`, and `[DONE]`.
 Only documents declaring `Type: task` are executable; `spec`, `research`,
-`prototype`, and `grilling` are not. `Blocked by:` declares local dependencies,
+`prototype`, `grilling`, and `check` (a manual check sheet) are not. `Blocked by:` declares local dependencies,
 and `Tier:` accepts `light`, `standard`, or `deep`. A missing tier runs as
 `standard` with a warning; a missing `Type:` is malformed.
 
@@ -160,12 +161,14 @@ All six bindings can be edited directly:
 
 The screen displays the resolved model string for every binding so inherited
 values are always visible. Selecting a binding walks through:
-1. **Agent:** `codex`, `pi`, `claude`, or `dsh`. The first option is
+1. **Choose an agent** from `codex`, `pi`, `claude`, `dsh`, and `agy`. The first option is
    `— inherit —`, which clears the binding back to its inherited fallback.
 2. **Preset** (only for `dsh`): `standard`, `minimal`, `code`, `cordis`, or `custom preset…`.
 3. **Route** (only for `dsh`): `deepseek-official`, `opencode-go`, or `custom…`.
-4. **Model:** live catalog from `pi --list-models` (for `pi`) or `opencode models` (for `dsh:opencode-go`);
-   curated models for other agents; or `custom model…` for freeform text input with interactive fuzzy search.
+4. **Choose a model** from the installed Codex catalog, the live catalog for
+   `pi`, `agy`, or `dsh:opencode-go`, or a curated list. LFI uses its curated Codex
+   list if the installed CLI cannot supply a catalog. Use `custom model…` to
+   enter a model manually.
 5. **Reasoning effort:** only levels supported by the selected agent are offered.
 
 Pressing `Esc` in a sub-menu cancels the selection and returns to the main list;
@@ -192,7 +195,8 @@ isolation provider):
 - validation and worktree setup commands
 - whether the review phase runs and the maximum remediation rounds
 - inactivity timeout
-- isolation provider (`local` by default, or explicit `none` for a disposable environment)
+- isolation provider (`local` by default — bubblewrap on Linux, Seatbelt on
+  macOS — or explicit `none` for a disposable environment)
 
 ### Prompt templates
 
@@ -284,15 +288,12 @@ The following settings are in `.lfi/config.env`:
 - `VALIDATION_REPAIR_ATTEMPTS=2` bounds model-driven validation repair. After
   every repair LFI reruns the full command itself; zero disables model repair,
   never the validation gate.
-- `EXCLUDED_TOOLS` defaults to empty. It is a comma-separated denylist of tool
-  names withheld from every agent LFI starts - workers, merger, reviewer, and
-  remediation alike - covering built-in and extension-registered tools. It keeps
+- `EXCLUDED_TOOLS` defaults to empty. It is a comma-separated denylist of built-in
+  and extension-registered tool names for `pi`, `claude`, and `dsh` in all roles. It keeps
   interactive-only or unwanted tools out of unattended runs without changing the
   agent's own configuration, so the same tools stay available when you run the
-  agent yourself. `pi` and `claude` honour it by hiding the tool; `dsh` honours
-  it as a refusal at call time - the model still sees the tool and learns it is
-  withheld only when it tries to use it. `codex` has no equivalent flag and
-  ignores the list.
+  agent yourself. `pi` and `claude` hide those tools. `dsh` shows the tools and
+  denies calls to them.
 
 `REVIEW_ENABLED` must be exactly `true` or `false`. Invalid values, negative or
 fractional remediation rounds, and other invalid configuration values are
@@ -319,7 +320,19 @@ Every worker and merger runs
 inside LFI's local isolation boundary, with the agent's own sandbox retained
 inside it. The filesystem is read-only except for the worktree, Git metadata,
 temporary storage, and package-manager caches; code-host credentials are hidden
-and network access remains available. Set `ISOLATION_PROVIDER=none` only when
+and network access remains available. `local` names that boundary rather than
+one implementation of it: on Linux it is built from bubblewrap, and on macOS,
+where user namespaces do not exist, from Seatbelt (`sandbox-exec`). Both are
+held to the same assertions. Two things differ on macOS: the Linux mechanism
+also separates process, IPC, and host namespaces, for which macOS offers no
+equivalent; and a credential is refused rather than replaced by an empty file,
+so the repository's own configuration stays readable while the settings that
+carry code-host credentials — a remote URL, an authorization header, a
+credential helper — are emptied for everything running inside. A token written
+into a URL-rewrite rule (`url.<base>.insteadOf`) is the one place that reaches
+neither way, and remains readable and usable on macOS. Codex's own
+sandbox stands down there, because macOS will not apply a second Seatbelt
+profile inside the first. Set `ISOLATION_PROVIDER=none` only when
 the surrounding environment is already disposable. Agents stage and commit
 their own work, and LFI accepts a successful exit only with commits ahead of
 the base. Uncommitted leftovers do not reject an attempt — the worktree is
@@ -345,7 +358,7 @@ task tier to an agent, model, and reasoning level, falling back to
 `DEFAULT_MODEL` when a tier mapping is empty. Use
 `<cli>:<model>:<reasoning>` (for example, `codex:gpt-5.6-sol:medium`,
 `pi:openai/gpt-5.6:high`, `claude:sonnet:high`, or `dsh:deepseek-v4-pro:high`).
-The supported CLIs are `codex`, `pi`, `claude`, and `dsh`; the model part is
+The supported CLIs are `codex`, `pi`, `claude`, `dsh`, and `agy`. The model part is
 passed to the CLI verbatim, so `claude` takes either an alias (`sonnet`,
 `opus`, `fable`, `haiku`) or a full model name (`claude-opus-5`), and `dsh` takes
 whatever model name the DeepSeek Harness accepts without LFI validating it
@@ -364,6 +377,24 @@ cheaper model there lowers the load review itself needs. If an agent rejects an
 explicitly configured worker model, LFI logs it, does not silently substitute
 another model, skips remaining tasks using that agent-model pair for that run,
 and continues other tiers.
+
+### Google Antigravity (`agy`)
+
+Install the [Antigravity CLI](https://antigravity.google/docs/cli/install/) and
+sign in through `agy` once. In `lfi init`, choose `agy` for a task tier, review,
+verification, or integration. The picker loads the models available to your
+account from `agy models` and offers manual entry for model slugs.
+
+For example, to run light tasks through Antigravity, set this in
+`.lfi/config.env`:
+
+```dotenv
+LIGHT_MODEL=agy:gemini-4-neon-low:low
+```
+
+Use a slug from your catalog and an effort supported by that model. `agy` accepts
+`low`, `medium`, `high`, `xhigh`, and `max`. `lfi run` reuses Antigravity's saved
+login and runs its tools inside LFI's isolation boundary.
 
 ### DeepSeek Harness (`dsh`)
 

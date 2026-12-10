@@ -17,6 +17,7 @@ import {
 } from "../src/config.js";
 import { initializeProject } from "../src/init.js";
 import { runDoctor } from "../src/doctor.js";
+import { resolveIsolationMechanism } from "../src/isolation-provider.js";
 import { configureTrackerContract } from "../src/local-setup.js";
 import { appendRunLog, pruneExpiredRunLogs } from "../src/logs.js";
 import { runCommand } from "../src/process.js";
@@ -463,12 +464,20 @@ test("doctor requires the DeepSeek Harness only when an agent is routed to dsh",
 });
 
 test("doctor checks local isolation and keeps its message actionable", async () => {
+  // The lighter provider is one boundary built by two mechanisms, so the check
+  // it requires is the one this platform can actually answer for.
+  const mechanism = resolveIsolationMechanism(DEFAULT_CONFIG.ISOLATION_PROVIDER);
+  const expected = mechanism === "seatbelt" ? "sandbox-exec" : "bwrap";
   const checks = await runDoctor(process.cwd(), "en", DEFAULT_CONFIG);
-  const isolation = checks.find((check) => check.name === "bwrap");
+  const isolation = checks.find((check) => check.name === expected);
 
   assert.ok(isolation);
   assert.equal(isolation.required, true);
-  assert.match(isolation.detail, /bwrap/u);
+  assert.match(isolation.detail, new RegExp(expected, "u"));
+  assert.equal(
+    checks.some((check) => check.name === (expected === "bwrap" ? "sandbox-exec" : "bwrap")),
+    false,
+  );
 });
 
 test("config rejects unsafe concurrency and invalid numeric values", () => {

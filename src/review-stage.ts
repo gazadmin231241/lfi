@@ -105,7 +105,7 @@ export const runReviewStage = async (options: {
     excludedTools: options.config.EXCLUDED_TOOLS,
     prefix: `${key}:review`,
     language: options.language,
-    session: options.session,
+    ...(options.reviewer.agent === options.worker.agent ? { session: options.session } : {}),
     writableDirectories: [options.log.directory],
   });
   options.providerLimit.observe(review);

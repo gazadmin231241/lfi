@@ -125,8 +125,9 @@ Tracker documents live in \`.scratch/\`. A feature has one \`Type: spec\` docume
 \`.scratch/<feature-slug>/issues/\`; a task without a specification is directly
 in \`.scratch/\`. LFI preserves the feature slug chosen at creation; renaming a
 specification document does not rename or replace its directory. LFI does own
-the directory's completion mark: once a feature has tasks and all of them are
-\`[DONE]\` or \`[CANCELLED]\`, the directory becomes
+the directory's completion mark: once a feature has tasks and every document in
+its \`issues/\` — tasks and manual checks alike — is \`[DONE]\` or
+\`[CANCELLED]\`, the directory becomes
 \`[DONE <first>-<last>] <feature-slug>\`, where the numbers span the identifiers
 the directory holds and collapse to a single number when it holds only one. The
 mark disappears again as soon as open work returns to the feature. Completed
@@ -159,8 +160,15 @@ kebab-case.
 ## Marker lines
 
 Every document has a mandatory \`Type:\` line: \`spec\`, \`task\`, \`research\`,
-\`prototype\`, or \`grilling\`. Only \`Type: task\` is executable; every other
-type is non-executable. A missing \`Type:\` line is an error.
+\`prototype\`, \`grilling\`, or \`check\`. Only \`Type: task\` is executable;
+every other type is non-executable. A missing \`Type:\` line is an error.
+
+A \`Type: check\` document is a manual check sheet: what a person, or an agent
+with a browser, opens and verifies by hand on a running application. Agents
+executing tasks never perform it. Place it in the feature's \`issues/\`
+directory with every task of the feature in \`Blocked by:\`; LFI then renames
+it to \`[READY]\` once the last of those tasks is done, and whoever ran the
+check renames it to \`[DONE]\`.
 
 \`Blocked by:\` lists comma-separated blocking \`LFI-N\` identifiers, or \`None\`
 when there are none. A \`Type: task\` document also has \`Tier: light\`,
@@ -191,7 +199,8 @@ ${TRACKER_CONTRACT_MARKER}
 \`.scratch/\`. LFI сохраняет slug каталога функции, выбранный при создании;
 переименование документа спецификации не переименовывает и не заменяет его
 каталог. А вот отметкой завершённости каталога управляет сам LFI: когда у
-функции есть задачи и все они \`[DONE]\` или \`[CANCELLED]\`, каталог получает
+функции есть задачи и каждый документ в её \`issues/\` — и задачи, и листы
+ручной проверки — \`[DONE]\` или \`[CANCELLED]\`, каталог получает
 имя \`[DONE <первый>-<последний>] <feature-slug>\`, где числа — размах
 идентификаторов, лежащих в каталоге, а при единственном идентификаторе остаётся
 одно число. Отметка снимается, как только в функции снова появляется незакрытая
@@ -225,8 +234,15 @@ ${TRACKER_CONTRACT_MARKER}
 ## Строки-маркеры
 
 В каждом документе обязательна строка \`Type:\`: \`spec\`, \`task\`,
-\`research\`, \`prototype\` или \`grilling\`. Исполняется только \`Type: task\`;
-все остальные типы неисполнимы. Отсутствующая строка \`Type:\` — ошибка.
+\`research\`, \`prototype\`, \`grilling\` или \`check\`. Исполняется только
+\`Type: task\`; все остальные типы неисполнимы. Отсутствующая строка \`Type:\` —
+ошибка.
+
+Документ \`Type: check\` — лист ручной проверки: что человек или агент с
+браузером открывает и проверяет руками на запущенном приложении. Агенты,
+исполняющие задачи, его не выполняют. Он лежит в каталоге \`issues/\` функции, а
+в \`Blocked by:\` у него все задачи функции; когда последняя из них закрыта, LFI
+переименовывает его в \`[READY]\`, а тот, кто прошёл проверку, — в \`[DONE]\`.
 
 \`Blocked by:\` содержит разделённые запятыми идентификаторы блокирующих
 \`LFI-N\` или \`None\`, если их нет. Документ \`Type: task\` также содержит

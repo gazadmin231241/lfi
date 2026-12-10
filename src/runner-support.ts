@@ -11,6 +11,7 @@ import type { Language } from "./i18n.js";
 import { localize } from "./i18n.js";
 import {
   appendRunLog,
+  openRunLogStream,
   redactSensitiveText,
   type RunLogContext,
 } from "./logs.js";
@@ -217,6 +218,70 @@ export class ValidationFailure extends Error {
   }
 }
 
+export type ValidationPhase = "combined" | "baseline";
+
+/** Progress events emitted while validating and recovering an integration. */
+export type IntegrationPhaseEvent =
+  | {
+      kind: "worktree-setup";
+      phase: ValidationPhase;
+    }
+  | {
+      kind: "setup";
+      phase: ValidationPhase;
+      step: number;
+      totalSteps: number;
+    }
+  | {
+      kind: "validate";
+      phase: ValidationPhase;
+      step: number;
+      totalSteps: number;
+    }
+  | {
+      kind: "retry";
+      phase: ValidationPhase;
+      retry: number;
+      maxRetries: number;
+      repairAttempt?: number;
+      maxRepairs?: number;
+    }
+  | { kind: "baseline-start" }
+  | { kind: "repair"; repairAttempt: number; maxRepairs: number }
+  | { kind: "post-repair"; repairAttempt: number; maxRepairs: number };
+
+const runLoggedProjectCommand = async (options: {
+  log: RunLogContext;
+  headerLines: readonly string[];
+  command: string;
+  cwd: string;
+  gitDirectory: string;
+  isolationProvider: LfiConfig["ISOLATION_PROVIDER"];
+  session?: IsolationSession;
+}) => {
+  const stream = await openRunLogStream(
+    options.log,
+    "integration",
+    options.headerLines,
+  );
+  let exitCode: number | undefined;
+  try {
+    const result = await runProjectCommand({
+      command: options.command,
+      cwd: options.cwd,
+      gitDirectory: options.gitDirectory,
+      isolationProvider: options.isolationProvider,
+      ...(options.session ? { session: options.session } : {}),
+      onStdoutLine: (line) => stream.writeLine(line),
+      onStderrLine: (line) => stream.writeLine(line),
+    });
+    exitCode = result.exitCode;
+    return result;
+  } finally {
+    await stream.close(exitCode === undefined ? [] : [`exit=${exitCode}`]);
+  }
+};
+
 /**
  * Runs the configured repository gate with bounded command retries and, for a
  * combined worktree, bounded model repair callbacks. Every repair is observed
@@ -228,16 +293,32 @@ export const validateIntegration = async (options: {
   gitDirectory: string;
   language: Language;
   log: RunLogContext;
-  phase: "baseline" | "combined";
+  phase: ValidationPhase;
   repair: (
     diagnostic: ValidationDiagnostic,
     repairAttempt: number,
   ) => Promise<void>;
   diagnose?: (diagnostic: ValidationDiagnostic) => Promise<void>;
+  onPhase?: (event: IntegrationPhaseEvent) => void;
   session?: IsolationSession;
 }): Promise<void> => {
+  const hasSetup = Boolean(options.config.WORKTREE_SETUP_COMMAND);
+  const hasValidate = Boolean(options.config.VALIDATE_COMMAND);
+  const totalSteps = (hasSetup ? 1 : 0) + (hasValidate ? 1 : 0);
+
   if (options.config.WORKTREE_SETUP_COMMAND) {
-    const setup = await runProjectCommand({
+    options.onPhase?.({
+      kind: "setup",
+      phase: options.phase,
+      step: 1,
+      totalSteps,
+    });
+    const setup = await runLoggedProjectCommand({
+      log: options.log,
+      headerLines: [
+        `phase=${options.phase}; step=setup`,
+        `$ ${options.config.WORKTREE_SETUP_COMMAND}`,
+      ],
       command: options.config.WORKTREE_SETUP_COMMAND,
       cwd: options.cwd,
       gitDirectory: options.gitDirectory,
@@ -266,17 +347,36 @@ export const validateIntegration = async (options: {
   let validationRun = 0;
   const runValidation = async (context: ValidationRunContext) => {
     validationRun += 1;
-    const validation = await runProjectCommand({
-      command: options.config.VALIDATE_COMMAND,
-      cwd: options.cwd,
-      gitDirectory: options.gitDirectory,
-      isolationProvider: options.config.ISOLATION_PROVIDER,
-      ...(options.session ? { session: options.session } : {}),
-    });
-    await appendRunLog(
-      options.log,
-      "integration",
-      [
+    if (context.step === "initial") {
+      options.onPhase?.({
+        kind: "validate",
+        phase: options.phase,
+        step: hasSetup ? 2 : 1,
+        totalSteps,
+      });
+    } else if (context.step === "retry") {
+      options.onPhase?.({
+        kind: "retry",
+        phase: options.phase,
+        retry: context.retry,
+        maxRetries: options.config.VALIDATION_RETRY_COUNT,
+        ...(context.repairAttempt !== undefined
+          ? {
+              repairAttempt: context.repairAttempt,
+              maxRepairs: options.config.VALIDATION_REPAIR_ATTEMPTS,
+            }
+          : {}),
+      });
+    } else {
+      options.onPhase?.({
+        kind: "post-repair",
+        repairAttempt: context.repairAttempt,
+        maxRepairs: options.config.VALIDATION_REPAIR_ATTEMPTS,
+      });
+    }
+    return await runLoggedProjectCommand({
+      log: options.log,
+      headerLines: [
         [
           `phase=${options.phase}`,
           `validation-run=${validationRun}`,
@@ -287,12 +387,13 @@ export const validateIntegration = async (options: {
             : []),
         ].join("; "),
         `$ ${options.config.VALIDATE_COMMAND}`,
-        validation.stdout,
-        validation.stderr,
-        `exit=${validation.exitCode}`,
-      ].filter(Boolean),
-    );
-    return validation;
+      ],
+      command: options.config.VALIDATE_COMMAND,
+      cwd: options.cwd,
+      gitDirectory: options.gitDirectory,
+      isolationProvider: options.config.ISOLATION_PROVIDER,
+      ...(options.session ? { session: options.session } : {}),
+    });
   };
   const diagnostic = await recoverValidation({
     command: options.config.VALIDATE_COMMAND,
@@ -305,7 +406,21 @@ export const validateIntegration = async (options: {
     ...(options.phase === "combined" && options.diagnose
       ? { diagnose: options.diagnose }
       : {}),
-    ...(options.phase === "combined" ? { repair: options.repair } : {}),
+    ...(options.phase === "combined"
+      ? {
+          repair: async (
+            failureDiagnostic: ValidationDiagnostic,
+            repairAttempt: number,
+          ) => {
+            options.onPhase?.({
+              kind: "repair",
+              repairAttempt,
+              maxRepairs: options.config.VALIDATION_REPAIR_ATTEMPTS,
+            });
+            await options.repair(failureDiagnostic, repairAttempt);
+          },
+        }
+      : {}),
   });
   await appendRunLog(options.log, "integration", [
     `phase=${options.phase}; validation-final=${diagnostic ? "failed" : "passed"}`,

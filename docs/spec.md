@@ -10,7 +10,7 @@ implementation of local Markdown tasks with pluggable coding agents.
 2. Local tracker documents are versioned under `.scratch/`: each
    specification has a directory containing its specification document and
    `issues/` subdirectory, while tasks without a specification are at the root.
-   A feature whose tasks are all closed is marked in its directory name
+   A feature whose tasks and manual checks are all closed is marked in its directory name
    (`[DONE <first>-<last>] <slug>`). When `TRACKER_ARCHIVE_DAYS` is set, LFI
    moves closed standalone documents and completed feature directories
    untouched for that many days into `.scratch/archive/`. All documents
@@ -20,8 +20,8 @@ implementation of local Markdown tasks with pluggable coding agents.
 3. `lfi run --dry-run` reports eligible and blocked work without mutations.
 4. `lfi run` performs at most ten stages, with at most three workers in
    parallel. Each task runs in `.lfi/worktrees/lfi-N`.
-5. Only documents declaring `Type: task` are executable. Specifications and
-   wayfinding documents are not. Unfinished local dependencies declared by the
+5. Only documents declaring `Type: task` are executable. Specifications,
+   wayfinding documents, and `Type: check` manual check sheets are not. Unfinished local dependencies declared by the
    task document block execution.
 6. Each execution tier selects an agent-model pair. Workers invoke that agent
    with the configured reasoning, the editable `task-prompt.md`, and the
@@ -46,7 +46,18 @@ implementation of local Markdown tasks with pluggable coding agents.
    attempt: only committed work reaches integration, and a worktree left dirty
    is preserved with its path and cleanup command instead of being removed.
    Agents, setup, and validation commands run inside LFI's isolation boundary;
-   an agent's own sandbox remains enabled inside it.
+   an agent's own sandbox remains enabled inside it, except where it would be a
+   second Seatbelt profile inside LFI's, which macOS refuses to apply. The
+   boundary is one promise built by whichever mechanism the platform supplies —
+   bubblewrap on Linux, Seatbelt on macOS — and both are verified against the
+   same filesystem and credential assertions. Two guarantees are weaker on
+   macOS. The Linux mechanism additionally separates process, IPC, and host
+   namespaces, which macOS has no equivalent for. And where bubblewrap covers
+   the repository's configuration with an empty file, Seatbelt can only refuse a
+   read, which git does not survive, so the file stays readable while the
+   settings that carry a code-host credential are emptied through environment
+   configuration: a credential is unusable inside rather than absent, and one
+   written into a URL-rewrite rule is neither.
 9. Successful branches merge into a temporary integration worktree. Conflicts
    invoke the merger model with `$resolving-merge-conflicts`. After a combined
    validation failure, LFI retries before invoking a model and then runs the

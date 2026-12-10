@@ -9,6 +9,7 @@ import type { ExecutionTier } from "./execution-tier.js";
 import type { ReasoningEffort } from "./config.js";
 import type { AgentModel } from "./config.js";
 import { formatRunMetrics, type RunMetricsReport } from "./run-metrics.js";
+import type { IntegrationPhaseEvent } from "./runner-support.js";
 import { TRACKER_ARCHIVE_DIRECTORY } from "./tracker-layout.js";
 import type { TrackerArchiveResult } from "./tracker-archive.js";
 
@@ -154,17 +155,93 @@ export const printIntegrationStarted = (
   );
 };
 
-export const printValidationStarted = (
+export const formatIntegrationPhase = (
+  language: Language,
+  event: IntegrationPhaseEvent,
+): string => {
+  switch (event.kind) {
+    case "worktree-setup":
+      return `    ${localize(
+        language,
+        "Preparing worktree for integration...",
+        "Подготовка worktree для интеграции...",
+      )}`;
+    case "setup": {
+      const counter = `[${event.step}/${event.totalSteps}]`;
+      return event.phase === "baseline"
+        ? `      ${counter} ${localize(
+            language,
+            "Base revision: refreshing worktree...",
+            "Базовая ревизия: обновление worktree...",
+          )}`
+        : `    ${counter} ${localize(
+            language,
+            "Refreshing integration worktree...",
+            "Обновление общего worktree...",
+          )}`;
+    }
+    case "validate": {
+      const counter = `[${event.step}/${event.totalSteps}]`;
+      return event.phase === "baseline"
+        ? `      ${counter} ${localize(
+            language,
+            "Base revision: validating...",
+            "Базовая ревизия: проверка...",
+          )}`
+        : `    ${counter} ${localize(
+            language,
+            "Validating combined changes...",
+            "Проверка объединённых изменений...",
+          )}`;
+    }
+    case "retry": {
+      if (event.phase === "baseline") {
+        return `      ${localize(
+          language,
+          `Base revision: retrying validation (${event.retry}/${event.maxRetries})...`,
+          `Базовая ревизия: повтор проверки (${event.retry}/${event.maxRetries})...`,
+        )}`;
+      }
+      if (event.repairAttempt !== undefined && event.maxRepairs !== undefined) {
+        return `    ${localize(
+          language,
+          `Retrying validation after repair ${event.repairAttempt}/${event.maxRepairs} (retry ${event.retry}/${event.maxRetries})...`,
+          `Повтор проверки после ремонта ${event.repairAttempt}/${event.maxRepairs} (повтор ${event.retry}/${event.maxRetries})...`,
+        )}`;
+      }
+      return `    ${localize(
+        language,
+        `Retrying validation (${event.retry}/${event.maxRetries})...`,
+        `Повтор проверки (${event.retry}/${event.maxRetries})...`,
+      )}`;
+    }
+    case "baseline-start":
+      return `    ${localize(
+        language,
+        "Checking base revision (baseline)...",
+        "Проверка базовой ревизии (baseline)...",
+      )}`;
+    case "repair":
+      return `    ${localize(
+        language,
+        `Repairing validation with merger (${event.repairAttempt}/${event.maxRepairs})...`,
+        `Ремонт проверки (merger ${event.repairAttempt}/${event.maxRepairs})...`,
+      )}`;
+    case "post-repair":
+      return `    ${localize(
+        language,
+        `Re-validating after repair (${event.repairAttempt}/${event.maxRepairs})...`,
+        `Повторная проверка после ремонта (${event.repairAttempt}/${event.maxRepairs})...`,
+      )}`;
+  }
+};
+
+export const printIntegrationPhase = (
   output: RunOutput,
   language: Language,
+  event: IntegrationPhaseEvent,
 ): void => {
-  output.log(
-    `    ${localize(
-      language,
-      "Validating combined changes...",
-      "Проверяются объединённые изменения...",
-    )}`,
-  );
+  output.log(formatIntegrationPhase(language, event));
 };
 
 /**

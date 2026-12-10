@@ -2,7 +2,11 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { compactCommandLine } from "./compact-command.js";
+import {
+  compactCommandLine,
+  formatFileToolInvocation,
+  type FileToolInvocation,
+} from "./compact-command.js";
 
 export { compactCommandLine } from "./compact-command.js";
 import {
@@ -14,10 +18,16 @@ import {
 import type { ReasoningEffort } from "./config.js";
 import { localize, type Language } from "./i18n.js";
 import { jsonRecord, numberField, stringField } from "./json-fields.js";
+// The mechanism comes from its own module rather than through the boundary: the
+// boundary imports this file for the agent profiles, and asking it back for a
+// value would close that circle.
+import {
+  resolveIsolationMechanism,
+  type IsolationProvider,
+} from "./isolation-mechanism.js";
 import {
   openIsolationSession,
   resolveGitIdentity,
-  type IsolationProvider,
   type IsolationSession,
 } from "./isolation-provider.js";
 import {
@@ -43,7 +53,8 @@ export {
   isProviderLimitError,
 } from "./provider-limit.js";
 
-export type AgentProvider = "codex" | "pi" | "claude" | "dsh";
+export const agentProviders = ["codex", "claude", "pi", "dsh", "agy"] as const;
+export type AgentProvider = (typeof agentProviders)[number];
 export const defaultAgentProvider: AgentProvider = "codex";
 
 /**
@@ -58,15 +69,8 @@ export const dshProfileName = "lfi";
 // stuck agent costs seconds instead of the whole idle timeout.
 const completionGraceMs = 20_000;
 
-const agentProviders: ReadonlySet<string> = new Set([
-  defaultAgentProvider,
-  "pi",
-  "claude",
-  "dsh",
-]);
-
 export const isAgentProvider = (value: string): value is AgentProvider =>
-  agentProviders.has(value);
+  agentProviders.some((agent) => agent === value);
 
 export interface AgentProfile {
   paths: readonly string[];
@@ -90,6 +94,7 @@ const stateDirectoryByAgent: Record<
     environment.CLAUDE_CONFIG_DIR?.trim() || join(homeDirectory, ".claude"),
   dsh: (homeDirectory, environment) =>
     environment.DSH_HOME?.trim() || join(homeDirectory, ".dsh"),
+  agy: (homeDirectory) => join(homeDirectory, ".gemini", "antigravity-cli"),
 };
 
 const profilePathsByAgent: Record<AgentProvider, (stateDirectory: string) => readonly string[]> = {
@@ -123,6 +128,7 @@ const profilePathsByAgent: Record<AgentProvider, (stateDirectory: string) => rea
     join(stateDirectory, ".credentials.yaml"),
     join(stateDirectory, ".env"),
   ],
+  agy: (stateDirectory) => [join(stateDirectory, "settings.json")],
 };
 
 // Claude Code keeps its account and project state in ~/.claude.json, one level
@@ -141,6 +147,7 @@ const writablePathsByAgent: Record<
   // The harness heals its profile symlink farm and appends its session log on
   // every launch, so its whole home stays writable.
   dsh: (stateDirectory) => [stateDirectory],
+  agy: (stateDirectory) => [stateDirectory],
 };
 
 const sharedSkillsDirectory = (homeDirectory: string): string =>
@@ -177,6 +184,7 @@ export const expandSkillPlaceholders = (
       // The harness publishes its skills as a `skill` tool taking a name, with
       // no user-facing sigil a headless prompt could carry.
       case "dsh":
+      case "agy":
         return `the "${skill}" skill`;
     }
   });
@@ -194,6 +202,7 @@ export const supportsReasoningEffort = (
       case "claude":
         return reasoning !== "ultra";
       case "dsh":
+      case "agy":
         return reasoning !== "ultra";
   }
 };
@@ -299,6 +308,8 @@ const unavailableModelErrorByAgent: Record<AgentProvider, RegExp> = {
   // one only surfaces as the provider's own rejected request.
   dsh:
     /(?:model not exist|invalid model|model\b[^\n]*(?:not (?:available|found|supported)|does not exist|do not have access))/iu,
+  agy:
+    /(?:unknown model|invalid model|model\b[^\n]*(?:not (?:available|found|supported)|does not exist|do not have access))/iu,
 };
 
 export const isUnavailableModelError = (
@@ -333,6 +344,8 @@ export interface AgentInvocationOptions {
   writableDirectories?: readonly string[];
   /** Tool names withheld from the agent, such as tools registered by extensions. */
   excludedTools?: readonly string[];
+  /** The boundary the agent will run inside, when one of its own would clash. */
+  isolationProvider?: IsolationProvider;
 }
 
 export interface AgentInvocation {
@@ -386,6 +399,22 @@ export const buildAgentInvocation = (
     if (options.model) args.push("--model", options.model);
     return { command: "claude", args, input: options.prompt };
   }
+  if (options.agent === "agy") {
+    const args = [
+      "--input-format", "stream-json",
+      "--output-format", "stream-json",
+      "--dangerously-skip-permissions",
+      "--add-dir", options.gitDirectory,
+      "--effort", options.reasoning,
+    ];
+    for (const directory of options.writableDirectories ?? []) {
+      args.push("--add-dir", directory);
+    }
+    if (options.model) args.push("--model", options.model);
+    // Send one turn over stdin so long prompts stay out of the argument list.
+    const input = JSON.stringify({ event: "user", message: { content: options.prompt } });
+    return { command: "agy", args, input: `${input}\n` };
+  }
   if (options.agent === "dsh") {
     // The harness has no flags for model, effort, or a tool denylist: every one
     // of them is a row in the composed plugin tree. LFI's bundle patch reads
@@ -411,13 +440,19 @@ export const buildAgentInvocation = (
       },
     };
   }
+  // Codex builds its own sandbox from Seatbelt, and macOS refuses to apply a
+  // second Seatbelt profile inside the first, so where LFI's boundary is already
+  // Seatbelt the agent's own layer has to stand down — the enclosing boundary is
+  // the boundary, exactly as it already is for dsh.
+  const nestedSeatbelt =
+    resolveIsolationMechanism(options.isolationProvider ?? "none") === "seatbelt";
   const args = [
     "--ask-for-approval",
     "never",
     "exec",
     "--json",
     "--sandbox",
-    "workspace-write",
+    nestedSeatbelt ? "danger-full-access" : "workspace-write",
     "--add-dir",
     options.gitDirectory,
   ];
@@ -442,10 +477,11 @@ interface AgentEventSummary {
   showInTerminal: boolean;
   agentMessage: boolean;
   error: boolean;
-  // The invocation behind a `$ ` line. The terminal prints a compacted,
-  // localized form of it while the task log keeps `text` verbatim, so nothing
-  // is lost where there is room for it.
+  /** The agent protocol reported a failed turn, even if the process exited 0. */
+  failedTurn?: boolean;
+  // The task log keeps the full invocation while the terminal shortens it.
   terminalCommand?: string;
+  terminalFileTool?: FileToolInvocation;
 }
 
 const progressLine = (text: string, showInTerminal = true): AgentEventSummary => ({
@@ -684,6 +720,56 @@ const codexEventSummaries = (
   return [];
 };
 
+const agyEventSummaries = (
+  event: Record<string, unknown>,
+  type: string | undefined,
+): readonly AgentEventSummary[] => {
+  if (type === "result") {
+    const result = jsonRecord(event.result);
+    if (!result) return [];
+    if (result.status !== "SUCCESS") {
+      const text = stringField(result, "error") ?? `agy: ${stringField(result, "status") ?? "ERROR"}`;
+      return [{ text, showInTerminal: false, agentMessage: true, error: true, failedTurn: true }];
+    }
+    // The terminal result carries the complete answer. Deltas may split the
+    // completion block or the structured response from a planning turn.
+    const text = stringField(result, "response");
+    return text ? [{ text, showInTerminal: true, agentMessage: true, error: false }] : [];
+  }
+  if (type !== "step_update") return [];
+  const step = jsonRecord(event.step_update);
+  if (step?.step_type !== "tool" || step.state !== "DONE") return [];
+  const tool = jsonRecord(step.tool_info);
+  const parameters = jsonRecord(tool?.parameters) ?? {};
+  const name = stringField(step, "tool_name") ?? "tool";
+  if (name === "run_command") {
+    return [toolInvocationLine(name, { command: stringField(parameters, "CommandLine") })];
+  }
+  const query = name === "grep_search" || name === "find_by_name"
+    ? stringField(parameters, name === "grep_search" ? "Query" : "Pattern")
+    : undefined;
+  const path = stringField(parameters, "Path")
+    ?? stringField(parameters, "TargetFile")
+    ?? stringField(parameters, "AbsolutePath")
+    ?? stringField(parameters, "SearchPath")
+    ?? stringField(parameters, "SearchDirectory")
+    ?? stringField(parameters, "DirectoryPath");
+  const start = numberField(parameters, "StartLine");
+  const end = numberField(parameters, "EndLine");
+  const range = end !== undefined ? `:${start ?? 1}-${end}` : start !== undefined ? `:${start}` : undefined;
+  const invocation = {
+    name: redactSensitiveText(name),
+    path: path === undefined ? undefined : redactSensitiveText(path),
+    // A partial match on an assignment may cover only the first word of a secret.
+    query: query === undefined || redactSensitiveText(query) === query ? query : "[REDACTED]",
+    range,
+  };
+  return [{
+    ...progressLine(`$ ${formatFileToolInvocation(invocation)}`),
+    terminalFileTool: invocation,
+  }];
+};
+
 const eventSummariesByAgent: Record<
   AgentProvider,
   (event: Record<string, unknown>, type: string | undefined) => readonly AgentEventSummary[]
@@ -692,6 +778,7 @@ const eventSummariesByAgent: Record<
   pi: piEventSummaries,
   claude: claudeEventSummaries,
   dsh: dshEventSummaries,
+  agy: agyEventSummaries,
 };
 
 export interface AgentEventReading {
@@ -707,7 +794,7 @@ export const readAgentEvent = (
   try {
     const event = jsonRecord(JSON.parse(line));
     if (!event) return { summaries: [], usage: undefined };
-    const type = stringField(event, "type");
+    const type = stringField(event, agent === "agy" ? "event" : "type");
     return {
       summaries: eventSummariesByAgent[agent](event, type),
       usage: readEventUsage(agent, event, type),
@@ -772,6 +859,7 @@ const runAgentInvocation = async (
   const completionGrace = new AbortController();
   let completionTimer: NodeJS.Timeout | undefined;
   let closedAfterCompletion = false;
+  let failedTurn = false;
   const armCompletionGrace = (): void => {
     if (completionTimer) clearTimeout(completionTimer);
     completionTimer = setTimeout(() => {
@@ -788,6 +876,7 @@ const runAgentInvocation = async (
       appendDetail(`${formatUsageLine(usageLabel(options.agent), reading.usage)}\n`);
     }
     for (const summary of reading.summaries) {
+      failedTurn ||= summary.failedTurn === true;
       if (summary.agentMessage) agentMessages.push(summary.text);
       if (summary.error) agentErrors.push(summary.text);
       const text = redactSensitiveText(summary.text);
@@ -797,15 +886,14 @@ const runAgentInvocation = async (
         // secrets (a minimum token length, or an exact environment value), so a
         // secret that compaction had already cut in half would slip past it and
         // reach the terminal as a prefix.
-        const terminalText = summary.terminalCommand === undefined
-          ? text
-          : `$ ${
-            compactCommandLine(
-              redactSensitiveText(summary.terminalCommand),
-              options.language,
-              options.cwd,
-            )
-          }`;
+        const invocation = summary.terminalFileTool
+          ? formatFileToolInvocation(summary.terminalFileTool, options.cwd)
+          : summary.terminalCommand && compactCommandLine(
+            redactSensitiveText(summary.terminalCommand),
+            options.language,
+            options.cwd,
+          );
+        const terminalText = invocation ? `$ ${invocation}` : text;
         const message = `[${options.prefix}] ${terminalText}`;
         if (options.log.output) options.log.output.log(message);
         else console.log(message);
@@ -857,7 +945,8 @@ const runAgentInvocation = async (
     const parsed = extractCompletionResult(agentMessages.join("\n"));
     const status = parsed.ok ? parsed.status : undefined;
     // Ending a lingering agent is a normal finish, not a failed run.
-    const exitCode = closedAfterCompletion && parsed.ok ? 0 : result.exitCode;
+    const exitCode = failedTurn ? (result.exitCode || 1)
+      : closedAfterCompletion && parsed.ok ? 0 : result.exitCode;
     const parsedSummary = parsed.ok
       ? parsed.summary
       : localize(

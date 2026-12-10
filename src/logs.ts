@@ -37,32 +37,37 @@ export interface RunOutput {
 }
 
 export const redactSensitiveText = (source: string): string => {
-  let redacted = source
+  const secrets = Object.entries(process.env)
+    .flatMap(([name, value]) =>
+      value && value.length >= 8 && /token|secret|password|passwd|api_key|private_key|credential/iu.test(name)
+        ? [value]
+        : [],
+    )
+    .sort((left, right) => right.length - left.length);
+  let redacted = source;
+  // Match complete values before the assignment pattern can consume a word from them.
+  for (const secret of secrets) {
+    redacted = redacted.replaceAll(secret, "[REDACTED]");
+  }
+  return redacted
     .replace(/\bgithub_pat_[a-z0-9_]{10,}\b/giu, "[REDACTED]")
     .replace(/\bgh[pousr]_[a-z0-9]{10,}\b/giu, "[REDACTED]")
+    .replace(/\bglpat-[a-z0-9_-]{10,}\b/giu, "[REDACTED]")
     .replace(/\b(?:sk|sess)-[a-z0-9_-]{10,}\b/giu, "[REDACTED]")
     .replace(
       /((?:token|secret|password|passwd|api_key|private_key|credentials?)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s]+)/giu,
       "$1[REDACTED]",
     );
-  for (const [name, value] of Object.entries(process.env)) {
-    if (
-      /token|secret|password|passwd|api_key|private_key|credential/iu.test(name) &&
-      value &&
-      value.length >= 8
-    ) {
-      redacted = redacted.replaceAll(value, "[REDACTED]");
-    }
-  }
-  return redacted;
 };
+
+const formatRunLogHeader = (runId: string, stage: number): string =>
+  `\n--- Run started: ${runId}; iteration: ${stage} ---\n`;
 
 export const formatRunLogSection = (
   runId: string,
   stage: number,
   content: string,
-): string =>
-  `\n--- Run started: ${runId}; iteration: ${stage} ---\n${content.trimEnd()}\n`;
+): string => `${formatRunLogHeader(runId, stage)}${content.trimEnd()}\n`;
 
 export const splitRunLogSections = (source: string): string[] =>
   source.trimStart().split(/(?=^--- Run started: )/gmu);
@@ -127,6 +132,46 @@ const trimRunLogToLimit = async (
   const kept = sectionsWithinLimit(sections, maxBytes * TRIM_HEADROOM);
   if (kept.length === sections.length) return;
   await writeRunLogSections(path, kept);
+};
+
+export interface RunLogStream {
+  readonly path: string;
+  writeLine: (line: string) => void;
+  close: (footerLines?: readonly string[]) => Promise<void>;
+}
+
+/**
+ * Opens a log section that writes command output line by line as it arrives,
+ * so long-running validation or setup commands remain observable in real time.
+ */
+export const openRunLogStream = async (
+  context: RunLogContext,
+  name: string,
+  headerLines: readonly string[] = [],
+): Promise<RunLogStream> => {
+  await mkdir(context.directory, { recursive: true });
+  const path = join(context.directory, `${name}.log`);
+  const header = `${formatRunLogHeader(context.startedAt, context.iteration)}${
+    headerLines.length > 0 ? `${headerLines.join("\n")}\n` : ""
+  }`;
+  await appendFile(path, redactSensitiveText(header));
+  let writes = Promise.resolve();
+  const queue = (text: string): void => {
+    writes = writes.then(() => appendFile(path, redactSensitiveText(text)));
+  };
+  return {
+    path,
+    writeLine: (line) => {
+      queue(`${line}\n`);
+    },
+    close: async (footerLines = []) => {
+      if (footerLines.length > 0) {
+        queue(`${footerLines.join("\n")}\n`);
+      }
+      await writes;
+      await trimRunLogToLimit(path, context.maxFileBytes ?? 0);
+    },
+  };
 };
 
 export const appendRunLog = async (

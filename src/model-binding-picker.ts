@@ -1,6 +1,8 @@
 import * as readline from "node:readline";
 
 import {
+  agentProviders as AGENTS,
+  isAgentProvider,
   supportsReasoningEffort,
   type AgentProvider,
 } from "./agent-provider.js";
@@ -12,6 +14,7 @@ import {
 } from "./config.js";
 import { fuzzyFilter } from "./fuzzy.js";
 import { type Language, localize } from "./i18n.js";
+import { jsonRecord, stringField } from "./json-fields.js";
 import { runCommand, type CommandOptions, type CommandResult } from "./process.js";
 
 export const DEFAULT_PI_MODELS_TIMEOUT_MS = 20_000;
@@ -279,10 +282,58 @@ export interface PrefetchModelsOptions extends FetchPiModelsOptions {
   availability?: Partial<Record<AgentProvider, boolean>> | undefined;
 }
 
+// Read the installed binary's picker catalog without refreshing it over the network.
+const loadCodexModels = async (options: PrefetchModelsOptions): Promise<string[]> => {
+  const timeout = AbortSignal.timeout(5_000);
+  const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+  try {
+    const result = await (options.runner ?? runCommand)(
+      "codex",
+      ["debug", "models", "--bundled"],
+      { signal },
+    );
+    if (result.exitCode !== 0 || signal.aborted) return [];
+
+    const models = jsonRecord(JSON.parse(result.stdout))?.models;
+    if (!Array.isArray(models)) return [];
+    const slugs = new Set<string>();
+    for (const entry of models) {
+      const model = jsonRecord(entry);
+      if (model?.visibility !== "list") continue;
+      const slug = stringField(model, "slug");
+      if (slug) slugs.add(slug);
+    }
+    return [...slugs];
+  } catch {
+    return [];
+  }
+};
+
+const agyCatalogError = (language: Language): string => localize(
+  language,
+  "Could not load agy models; enter the model manually.",
+  "Не удалось загрузить каталог agy. Введите модель вручную.",
+);
+
+const loadAgyModels = async (options: PrefetchModelsOptions): Promise<string[]> => {
+  const timeout = AbortSignal.timeout(10_000);
+  const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+  const result = await (options.runner ?? runCommand)("agy", ["models"], { signal })
+    .catch(() => undefined);
+  if (!result || result.exitCode !== 0 || signal.aborted) return [];
+  // `agy models` writes one tab-separated slug and display name per line.
+  const slugs = new Set<string>();
+  for (const line of result.stdout.split(/\r?\n/u)) {
+    const [slug, name] = line.split("\t", 2);
+    if (slug && name && /^[\w.-]+$/u.test(slug)) slugs.add(slug);
+  }
+  return [...slugs];
+};
+
 /**
- * Loads every model catalog an installed CLI can enumerate (pi and opencode).
- * Other providers fall back to their curated lists.
- * Never rejects — a failed provider surfaces as an entry in `errors`.
+ * Loads model catalogs from Codex, pi, agy, and opencode for the picker.
+ * Codex uses its curated list if the installed CLI can't provide a catalog.
+ * Never rejects. Providers that report a failure surface it in `errors`.
  */
 export const prefetchAgentModels = async (
   options: PrefetchModelsOptions = {},
@@ -291,6 +342,13 @@ export const prefetchAgentModels = async (
   const catalog: AgentModelCatalog = { models: {}, errors: {} };
 
   const tasks: Promise<void>[] = [];
+
+  if (availability?.codex !== false) {
+    tasks.push((async () => {
+      const models = await loadCodexModels(options);
+      if (models.length > 0) catalog.models.codex = models;
+    })());
+  }
 
   if (!availability || availability.pi !== false) {
     tasks.push((async () => {
@@ -313,6 +371,14 @@ export const prefetchAgentModels = async (
       } else if (!result.ok && result.error) {
         catalog.errors.opencodeGo = result.error;
       }
+    })());
+  }
+
+  if (availability?.agy) {
+    tasks.push((async () => {
+      const models = await loadAgyModels(options);
+      catalog.models.agy = models;
+      if (models.length === 0) catalog.errors.agy = agyCatalogError(options.language ?? "en");
     })());
   }
 
@@ -505,9 +571,8 @@ export const getCuratedRoutes = (agent: AgentProvider): readonly string[] =>
   agent === "dsh" ? DSH_ROUTES : [];
 
 /**
- * Fallback catalogs for CLIs that cannot enumerate their own models
- * (neither `codex` nor `claude` has a list command). Aliases are listed
- * ahead of full ids because they keep pointing at the current release.
+ * Fallback catalogs when a CLI catalog is unavailable. Aliases are listed
+ * ahead of full IDs because they keep pointing at the current release.
  */
 const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
   codex: [
@@ -524,6 +589,7 @@ const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
     "sonnet",
     "fable",
     "haiku",
+    "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
     "claude-fable-5",
@@ -531,6 +597,7 @@ const curatedModelsByAgent: Record<AgentProvider, readonly string[]> = {
   ],
   pi: [],
   dsh: [],
+  agy: [],
 };
 
 const dshCuratedModelsByRoute: Record<string, readonly string[]> = {
@@ -613,6 +680,12 @@ export const getAvailableReasoning = (
 ): readonly ReasoningEffort[] =>
   allReasoningEfforts.filter((effort) => supportsReasoningEffort(agent, effort));
 
+const initialReasoningIndex = (agent: AgentProvider | undefined, model: string): number => {
+  if (agent !== "agy") return 0;
+  const suffix = model.split("-").at(-1) ?? "";
+  return isReasoningEffort(suffix) ? Math.max(0, getAvailableReasoning(agent).indexOf(suffix)) : 0;
+};
+
 export type PickerView =
   | "main"
   | "agent"
@@ -634,7 +707,7 @@ export interface PickerState {
   view: PickerView;
   cursor: number;
   bindings: ModelBindings;
-  availability: Record<AgentProvider, boolean>;
+  availability: Partial<Record<AgentProvider, boolean>>;
   language: Language;
   editingBinding?: BindingKey | undefined;
   selectedAgent?: AgentProvider | undefined;
@@ -653,7 +726,8 @@ export type PickerKeyResult =
   | { type: "done"; bindings: ModelBindings }
   | { type: "cancel" };
 
-const AGENTS: readonly AgentProvider[] = ["codex", "claude", "pi", "dsh"] as const;
+const loadsModelCatalog = (agent: AgentProvider): boolean =>
+  agent === "codex" || agent === "pi" || agent === "dsh" || agent === "agy";
 
 export const applyBindingsToConfig = (
   config: LfiConfig,
@@ -699,7 +773,7 @@ export const applyBindingsToConfig = (
 
 export const createInitialPickerState = (
   initialBindings: Partial<ModelBindings>,
-  availability: Record<AgentProvider, boolean>,
+  availability: Partial<Record<AgentProvider, boolean>>,
   language: Language = "en",
 ): PickerState => ({
   view: "main",
@@ -830,7 +904,7 @@ export const handlePickerKey = (
           };
         }
         const models = getCuratedModels(selectedAgent, undefined, state.modelsByAgent);
-        if (selectedAgent === "pi" && models.length === 0) {
+        if ((selectedAgent === "pi" || selectedAgent === "agy") && models.length === 0) {
           return {
             type: "continue",
             state: {
@@ -840,8 +914,9 @@ export const handlePickerKey = (
               selectedAgent,
               selectedRoute: undefined,
               inputBuffer: "",
-              errorMessage:
-                state.errorMessage ??
+              errorMessage: selectedAgent === "agy"
+                ? agyCatalogError(state.language)
+                : state.errorMessage ??
                 localize(
                   state.language,
                   "pi CLI is not found on host; enter model manually.",
@@ -1190,7 +1265,7 @@ export const handlePickerKey = (
           state: {
             ...state,
             view: "reasoning",
-            cursor: 0,
+            cursor: initialReasoningIndex(agent, selectedModel),
             selectedModel,
           },
         };
@@ -1349,13 +1424,7 @@ export const handlePickerKey = (
             } else {
               candidate = `dsh:${input}`;
             }
-          } else if (
-            input.includes(":") &&
-            (input.startsWith("codex:") ||
-              input.startsWith("claude:") ||
-              input.startsWith("pi:") ||
-              input.startsWith("dsh:"))
-          ) {
+          } else if (input.includes(":") && isAgentProvider(input.slice(0, input.indexOf(":")))) {
             candidate = input;
           } else {
             candidate = `${agent}:${input}`;
@@ -1402,7 +1471,7 @@ export const handlePickerKey = (
             state: {
               ...state,
               view: "reasoning",
-              cursor: 0,
+              cursor: initialReasoningIndex(parsed.agent, parsed.model),
               selectedAgent: parsed.agent,
               selectedModel: parsed.model,
               inputBuffer: undefined,
@@ -1566,15 +1635,10 @@ export const renderPickerView = (state: PickerState): string => {
         const isSelected = state.cursor === itemIndex;
         const prefix = isSelected ? "> " : "  ";
         const available = state.availability[agent] ?? false;
-        const catalog =
-          agent === "pi"
-            ? state.modelsByAgent?.pi
-            : agent === "dsh"
-              ? state.modelsByAgent?.opencodeGo
-              : state.modelsByAgent?.[agent];
+        const catalog = state.modelsByAgent?.[agent === "dsh" ? "opencodeGo" : agent];
         const status = !available
           ? localize(lang, "not found", "не найден")
-          : state.catalogLoading && (agent === "pi" || agent === "dsh")
+          : state.catalogLoading && loadsModelCatalog(agent)
             ? localize(lang, "loading catalog…", "загружаем каталог…")
             : catalog && catalog.length > 0
               ? localize(
@@ -1764,7 +1828,7 @@ export const checkHostAgentAvailability = async (): Promise<
 export interface RunPickerOptions {
   initialBindings: Partial<ModelBindings>;
   language: Language;
-  availability?: Record<AgentProvider, boolean> | undefined;
+  availability?: Partial<Record<AgentProvider, boolean>> | undefined;
   commandRunner?: (
     (
       command: string,
@@ -1779,8 +1843,8 @@ export interface RunPickerOptions {
    * as soon as it opens.
    */
   preloadedModels?: Promise<AgentModelCatalog> | AgentModelCatalog | undefined;
-  input?: NodeJS.ReadStream | undefined;
-  output?: NodeJS.WriteStream | undefined;
+  input?: (NodeJS.ReadableStream & Partial<Pick<NodeJS.ReadStream, "isTTY" | "setRawMode" | "ref">>) | undefined;
+  output?: Pick<NodeJS.WriteStream, "write"> | undefined;
 }
 
 export const runModelBindingPicker = async (
@@ -1850,7 +1914,9 @@ export const runModelBindingPicker = async (
       }
     };
 
+    let keypressVersion = 0;
     const onKeypress = async (_ch: string | undefined, key: readline.Key) => {
+      const version = ++keypressVersion;
       if (
         state.view === "agent" &&
         (key.name === "return" || key.name === "enter")
@@ -1860,12 +1926,11 @@ export const runModelBindingPicker = async (
         const selectedIndex = hasInherit ? state.cursor - 1 : state.cursor;
         if (selectedIndex >= 0) {
           const agent = AGENTS[selectedIndex];
-          if (agent === "pi" && state.modelsByAgent?.pi === undefined) {
+          if (agent && loadsModelCatalog(agent) && state.catalogLoading) {
             // Wait for the fetch already in flight rather than starting another.
-            await applyCatalog(await catalogPromise);
-          }
-          if (agent === "dsh" && state.modelsByAgent?.opencodeGo === undefined) {
-            await applyCatalog(await catalogPromise);
+            const catalog = await catalogPromise;
+            if (finished || version !== keypressVersion) return;
+            applyCatalog(catalog);
           }
         }
       }

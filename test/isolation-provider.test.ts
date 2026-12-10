@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,10 +7,12 @@ import test from "node:test";
 import {
   openIsolationSession,
   resolveIsolationDeclaration,
+  resolveIsolationMechanism,
   sanitizeAgentEnvironment,
   withIsolationSession,
 } from "../src/isolation-provider.js";
 import { resolveAgentProfile } from "../src/agent-provider.js";
+import { runCommand } from "../src/process.js";
 
 const stdoutLines: string[] = [];
 const stderrLines: string[] = [];
@@ -49,6 +51,7 @@ test("local isolation session runs commands without changing boundary mechanics"
   ]);
   const session = await openIsolationSession({
     provider: "local",
+    platform: "linux",
     agent: "codex",
     worktree: "/workspace/task",
     gitDirectory,
@@ -133,6 +136,7 @@ test("local isolation derives credential exclusions and package caches on open",
   ]);
   const session = await openIsolationSession({
     provider: "local",
+    platform: "linux",
     agent: "codex",
     worktree: "/workspace/task",
     gitDirectory,
@@ -187,6 +191,7 @@ test("local isolation keeps every declared agent state path writable inside the 
   for (const agent of ["codex", "pi", "claude", "dsh"] as const) {
     const session = await openIsolationSession({
       provider: "local",
+      platform: "linux",
       agent,
       worktree: "/workspace/task",
       gitDirectory,
@@ -210,6 +215,70 @@ test("local isolation keeps every declared agent state path writable inside the 
     await session.close();
   }
   await rm(root, { recursive: true, force: true });
+});
+
+test("an alternate Codex home can write through links to the default session directories", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "lfi-codex-session-links-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const homeDirectory = join(root, "home");
+  const sessionLocks = join(homeDirectory, ".codex", "thread-writer-locks");
+  const sessions = join(homeDirectory, ".codex", "sessions");
+  const profile = join(root, "profile");
+  const unrelatedProfile = join(root, "unrelated-profile");
+  const gitDirectory = join(root, "repository", ".git");
+  await Promise.all(
+    [sessionLocks, sessions, profile, unrelatedProfile, gitDirectory].map(
+      (path) => mkdir(path, { recursive: true }),
+    ),
+  );
+  await Promise.all([
+    symlink(sessionLocks, join(profile, "thread-writer-locks"), "dir"),
+    symlink(sessions, join(profile, "sessions"), "dir"),
+    symlink(root, join(unrelatedProfile, "thread-writer-locks"), "dir"),
+  ]);
+  const declare = (codexHome: string) => resolveIsolationDeclaration(
+    {
+      agent: "codex",
+      worktree: join(root, "repository"),
+      gitDirectory,
+      homeDirectory,
+      environment: { ...command.environment, CODEX_HOME: codexHome },
+    },
+    join(gitDirectory, "safe-git-config"),
+  );
+
+  assert.deepEqual((await declare(profile)).agentWritablePaths, [profile, sessionLocks, sessions]);
+  assert.deepEqual((await declare(unrelatedProfile)).agentWritablePaths, [unrelatedProfile]);
+});
+
+test("isolated Codex commands keep SQLite in the writable alternate profile", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-codex-sqlite-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const homeDirectory = join(root, "home");
+  const profile = join(root, "alternate profile");
+  const gitDirectory = join(root, "repository", ".git");
+  await mkdir(gitDirectory, { recursive: true });
+
+  for (const platform of ["linux", "darwin"] as const) {
+    const session = await openIsolationSession({
+      provider: "local",
+      platform,
+      agent: "codex",
+      worktree: join(root, "repository"),
+      gitDirectory,
+      homeDirectory,
+      environment: { ...command.environment, CODEX_HOME: profile },
+    });
+    try {
+      assert.deepEqual(session.prepare(command).args.slice(-5), [
+        "codex", "-c", `sqlite_home=${JSON.stringify(profile)}`, "exec", "-",
+      ]);
+      const validation = { ...command, command: "pnpm", args: ["check"] };
+      assert.deepEqual(session.prepare(validation).args.slice(-3), ["--", "pnpm", "check"]);
+    } finally {
+      await session.close();
+    }
+  }
 });
 
 test("an invocation's own variables survive environment sanitization", async () => {
@@ -261,6 +330,7 @@ test("local isolation binds explicitly declared output directories writable", as
   ]);
   const session = await openIsolationSession({
     provider: "local",
+    platform: "linux",
     agent: "codex",
     worktree: "/workspace/task",
     gitDirectory,
@@ -351,4 +421,205 @@ test("withIsolationSession closes after failure", async () => {
     /command failed/u,
   );
   assert.equal(closed, true);
+});
+
+test("the lighter provider builds its boundary from the platform's mechanism", () => {
+  assert.equal(resolveIsolationMechanism("local", "linux"), "bubblewrap");
+  assert.equal(resolveIsolationMechanism("local", "darwin"), "seatbelt");
+  assert.equal(resolveIsolationMechanism("none", "darwin"), "none");
+  assert.equal(resolveIsolationMechanism("none", "linux"), "none");
+});
+
+const seatbeltSession = async (root: string) => {
+  const gitDirectory = join(root, "repository", ".git");
+  const homeDirectory = join(root, "home", "agent");
+  await Promise.all([
+    mkdir(join(homeDirectory, ".ssh"), { recursive: true }),
+    mkdir(join(homeDirectory, ".config", "gh"), { recursive: true }),
+    mkdir(gitDirectory, { recursive: true }),
+  ]);
+  await Promise.all([
+    writeFile(join(homeDirectory, ".git-credentials"), "secret"),
+    writeFile(join(gitDirectory, "config"), "unsafe"),
+  ]);
+  return {
+    gitDirectory,
+    homeDirectory,
+    session: await openIsolationSession({
+      provider: "local",
+      platform: "darwin",
+      agent: "claude",
+      worktree: join(root, "task"),
+      gitDirectory,
+      homeDirectory,
+      environment: command.environment,
+    }),
+  };
+};
+
+test("seatbelt isolation denies every write the lighter mechanism does not bind", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-isolation-seatbelt-"));
+  const { session, gitDirectory, homeDirectory } = await seatbeltSession(root);
+  const logDirectory = join(root, "logs");
+  const wrapped = session.prepare({ ...command, writableDirectories: [logDirectory] });
+
+  assert.equal(wrapped.command, "sandbox-exec");
+  assert.equal(wrapped.args[0], "-p");
+  assert.deepEqual(wrapped.args.slice(2), ["--", "codex", "exec", "-"]);
+  const profile = wrapped.args[1] ?? "";
+  assert.match(profile, /^\(version 1\)\n\(allow default\)\n\(deny file-write\* \(subpath "\/"\)\)/u);
+  for (const writable of [
+    join(root, "task"),
+    gitDirectory,
+    join(homeDirectory, ".npm"),
+    join(homeDirectory, ".local/share/pnpm/store"),
+    join(homeDirectory, ".claude"),
+    join(homeDirectory, ".claude.json"),
+    logDirectory,
+    "/tmp",
+    "/dev",
+  ]) {
+    assert.ok(
+      profile.includes(`(allow file-write* (subpath "${writable}"))`),
+      `${writable} must stay writable`,
+    );
+  }
+  for (const credential of [
+    join(homeDirectory, ".ssh"),
+    join(homeDirectory, ".config/gh"),
+  ]) {
+    assert.ok(
+      profile.includes(`(deny file-read* (subpath "${credential}"))`),
+      `${credential} must be unreachable`,
+    );
+  }
+  assert.ok(
+    profile.includes(`(deny file-read* (literal "${join(homeDirectory, ".git-credentials")}"))`),
+  );
+  // A firmlinked path is named by both spellings, because Seatbelt matches the
+  // resolved one and a temporary directory arrives unresolved.
+  assert.ok(profile.includes('(allow file-write* (subpath "/private/tmp"))'));
+  assert.ok(
+    profile.includes(`(allow file-write* (subpath "/private${join(root, "task")}"))`) ||
+      !root.startsWith("/var"),
+  );
+  assert.equal(wrapped.environment.GH_TOKEN, undefined);
+  assert.equal(wrapped.environment.OPENAI_API_KEY, "agent-api-test-value");
+  assert.equal(wrapped.environment.GIT_CONFIG_GLOBAL, "/dev/null");
+  await session.close();
+  await rm(root, { recursive: true, force: true });
+});
+
+test("seatbelt isolation neutralises the repository's credential-bearing configuration", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-isolation-seatbelt-git-"));
+  const repository = join(root, "repository");
+  await mkdir(repository, { recursive: true });
+  const git = async (...args: string[]) => {
+    const result = await runCommand("git", args, { cwd: repository });
+    assert.equal(result.exitCode, 0, result.stderr);
+  };
+  await git("init", "-b", "main");
+  await git("config", "remote.origin.url", "https://code-host-test-value@example.test/p.git");
+  await git("config", "http.extraheader", "authorization: test");
+  await git("config", "user.email", "agent@example.test");
+  const gitDirectory = join(repository, ".git");
+  const declaration = await resolveIsolationDeclaration(
+    {
+      agent: "claude",
+      worktree: repository,
+      gitDirectory,
+      homeDirectory: join(root, "home"),
+      environment: command.environment,
+    },
+    join(root, "safe-git-config"),
+  );
+
+  assert.deepEqual(
+    [...declaration.credentialGitConfigKeys].sort(),
+    ["http.extraheader", "remote.origin.url"],
+  );
+  // The identity the user configured is not a credential and is not touched.
+  assert.equal(declaration.credentialGitConfigKeys.includes("user.email"), false);
+
+  const session = await openIsolationSession({
+    provider: "local",
+    platform: "darwin",
+    agent: "claude",
+    worktree: repository,
+    gitDirectory,
+    homeDirectory: join(root, "home"),
+    environment: command.environment,
+  });
+  const wrapped = session.prepare(command);
+  const keys = [wrapped.environment.GIT_CONFIG_KEY_0, wrapped.environment.GIT_CONFIG_KEY_1];
+
+  assert.equal(wrapped.environment.GIT_CONFIG_COUNT, "2");
+  assert.deepEqual([...keys].sort(), ["http.extraheader", "remote.origin.url"]);
+  assert.equal(wrapped.environment.GIT_CONFIG_VALUE_0, "");
+  assert.equal(wrapped.environment.GIT_CONFIG_VALUE_1, "");
+  await session.close();
+  await rm(root, { recursive: true, force: true });
+});
+
+test("a resolved package store is shared, declared, and writable under both mechanisms", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-isolation-store-"));
+  const gitDirectory = join(root, "repository", ".git");
+  const worktree = join(root, "task");
+  await Promise.all([
+    mkdir(gitDirectory, { recursive: true }),
+    mkdir(worktree, { recursive: true }),
+  ]);
+  // The store is only worth asking about where the project keeps a pnpm
+  // lockfile, so the question is posed the way a real worktree poses it.
+  await writeFile(join(worktree, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+  const declaration = await resolveIsolationDeclaration(
+    {
+      agent: "claude",
+      worktree,
+      gitDirectory,
+      homeDirectory: join(root, "home"),
+      environment: process.env,
+    },
+    join(root, "safe-git-config"),
+  );
+  const store = declaration.packageStoreDirectory;
+  // The store is the host's own, so a machine without the package manager has
+  // none to declare and the rest of the boundary is unchanged.
+  if (store === undefined) return;
+
+  assert.ok(store.startsWith("/"));
+  // Asked once outside the boundary and stated as configuration, so that nothing
+  // inside has to probe a state home it is not allowed to write.
+  assert.equal(declaration.environment.npm_config_store_dir, store);
+  for (const platform of ["linux", "darwin"] as const) {
+    const session = await openIsolationSession({
+      provider: "local",
+      platform,
+      agent: "claude",
+      worktree,
+      gitDirectory,
+      homeDirectory: join(root, "home"),
+      environment: process.env,
+    });
+    const wrapped = session.prepare(command);
+    assert.equal(wrapped.environment.npm_config_store_dir, store);
+    if (platform === "linux") {
+      assert.ok(
+        wrapped.args.some(
+          (value, index) =>
+            value === "--bind-try" &&
+            wrapped.args[index + 1] === store &&
+            wrapped.args[index + 2] === store,
+        ),
+        "bubblewrap must keep the store writable",
+      );
+    } else {
+      assert.ok(
+        (wrapped.args[1] ?? "").includes(`(allow file-write* (subpath "${store}"))`),
+        "seatbelt must keep the store writable",
+      );
+    }
+    await session.close();
+  }
+  await rm(root, { recursive: true, force: true });
 });

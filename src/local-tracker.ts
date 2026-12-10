@@ -19,7 +19,8 @@ export type TrackerDocumentType =
   | "spec"
   | "research"
   | "prototype"
-  | "grilling";
+  | "grilling"
+  | "check";
 export type TrackerStatus = "ready" | "completed" | "cancelled";
 
 export interface TrackerDocument {
@@ -48,6 +49,7 @@ const documentTypes: readonly TrackerDocumentType[] = [
   "research",
   "prototype",
   "grilling",
+  "check",
 ];
 const trackerStatusPrefixes = [
   "SPEC",
@@ -249,7 +251,7 @@ const validateTracker = (
     }
     for (const blocker of document.blockedBy) {
       const target = byId.get(blocker);
-      if (!target || target.type !== "task") {
+      if (!target || target.type === "spec") {
         throw new Error(
           `${document.id}: missing blocker / отсутствует блокирующая задача ${blocker}`,
         );
@@ -358,9 +360,9 @@ export const runnableLocalTasks = (
   selection: TaskSelection = [],
 ): { runnable: TrackerDocument[]; blocked: TrackerDocument[] } => {
   const completed = new Set(
-    tracker.tasks
-      .filter((task) => task.status === "completed")
-      .map((task) => task.id),
+    tracker.documents
+      .filter((item) => item.status === "completed")
+      .map((item) => item.id),
   );
   const stageOf = new Map<string, number>();
   selection.forEach((stage, index) => {

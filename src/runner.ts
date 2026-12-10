@@ -20,7 +20,7 @@ export const dryRun = async (
         task,
         task.blockedBy.filter(
           (id) =>
-            tracker.tasks.find((candidate) => candidate.id === id)?.status !==
+            tracker.documents.find((candidate) => candidate.id === id)?.status !==
             "completed",
         ),
       ),

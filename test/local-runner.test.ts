@@ -23,7 +23,8 @@ import {
   codexCompletionEvent,
   completeReviewWithNoFindings,
 } from "./helpers/agent-events.js";
-import { fakeIsolationExecutable, useFixtureSkillRoot } from "./support.js";
+import { resolveIsolationMechanism } from "../src/isolation-provider.js";
+import { installFakeIsolation, useFixtureSkillRoot } from "./support.js";
 
 // Prompt rendering inlines skill bodies, so stock templates need a skill root
 // that does not depend on what this machine has installed.
@@ -253,13 +254,9 @@ printf 'called\\n' >> "${ghCalls}"
 exit 97
 `,
   );
-  await writeFile(
-    join(tools, "bwrap"),
-    fakeIsolationExecutable(join(lfiRoot, "isolation-calls")),
-  );
+  await installFakeIsolation(tools, join(lfiRoot, "isolation-calls"));
   await chmod(join(tools, "codex"), 0o755);
   await chmod(join(tools, "gh"), 0o755);
-  await chmod(join(tools, "bwrap"), 0o755);
   const git = async (...args: string[]) => {
     const result = await runCommand("git", args, { cwd: root });
     assert.equal(result.exitCode, 0, result.stderr);
@@ -384,14 +381,27 @@ exit 97
     join(lfiRoot, "isolation-calls"),
     "utf8",
   );
-  assert.match(isolationCalls, /worktrees\/lfi-1\|.*-- codex /u);
-  assert.match(isolationCalls, /worktrees\/lfi-1\|.*-- .* -lc test -f \.git/u);
-  assert.match(isolationCalls, /worktrees\/integration-.*\|.*-- .* -lc test -f \.git/u);
+  // What the boundary was asked to run is matched across the arguments it was
+  // given, and those span several lines wherever the mechanism states itself as
+  // a profile rather than a list of mounts.
+  assert.match(isolationCalls, /worktrees\/lfi-1\|[\s\S]*?-- codex /u);
+  assert.match(isolationCalls, /worktrees\/lfi-1\|[\s\S]*?-- \S* -lc test -f \.git/u);
   assert.match(
     isolationCalls,
-    /worktrees\/integration-.*\|.*-- .* -lc printf 'validation detail/u,
+    /worktrees\/integration-[\s\S]*?\|[\s\S]*?-- \S* -lc test -f \.git/u,
   );
-  assert.match(isolationCalls, /--sandbox workspace-write/u);
+  assert.match(
+    isolationCalls,
+    /worktrees\/integration-[\s\S]*?\|[\s\S]*?-- \S* -lc printf 'validation detail/u,
+  );
+  // Codex keeps its own sandbox except where it would be a second Seatbelt
+  // profile inside LFI's, which macOS refuses to apply.
+  assert.match(
+    isolationCalls,
+    resolveIsolationMechanism("local") === "seatbelt"
+      ? /--sandbox danger-full-access/u
+      : /--sandbox workspace-write/u,
+  );
   assert.match(isolationCalls, /--add-dir/u);
   await assert.rejects(readFile(ghCalls, "utf8"));
 
@@ -629,12 +639,8 @@ printf 'done\\n' > "$(basename "$PWD").txt"
 ${codexCompletionEvent("completed", "implemented")}
 `,
   );
-  await writeFile(
-    join(tools, "bwrap"),
-    fakeIsolationExecutable(join(lfiRoot, "isolation-calls")),
-  );
+  await installFakeIsolation(tools, join(lfiRoot, "isolation-calls"));
   await chmod(join(tools, "codex"), 0o755);
-  await chmod(join(tools, "bwrap"), 0o755);
   const git = async (...args: string[]) => {
     const result = await runCommand("git", args, { cwd: root });
     assert.equal(result.exitCode, 0, result.stderr);

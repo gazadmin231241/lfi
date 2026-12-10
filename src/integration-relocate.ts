@@ -13,7 +13,11 @@ import {
 import { appendRunLog, type RunLogContext } from "./logs.js";
 import type { RunMetrics } from "./run-metrics.js";
 import type { PromptTemplates } from "./prompts.js";
-import { mergeWithAgent, validateIntegration } from "./runner-support.js";
+import {
+  mergeWithAgent,
+  validateIntegration,
+  type IntegrationPhaseEvent,
+} from "./runner-support.js";
 
 /** Opens the configured isolation session around one integration worktree. */
 export const withIntegrationSession = async <Result>(
@@ -82,6 +86,7 @@ export const relocateIntegration = async (options: {
   metrics?: RunMetrics;
   /** Who the relocation call is booked under, alongside the other integration work. */
   taskId?: string;
+  onPhase?: (event: IntegrationPhaseEvent) => void;
 }): Promise<Relocation> => {
   // Relocation only addresses one cause: the host base branch carries commits
   // the integration branch does not. Anything else (a dirty host worktree, for
@@ -183,6 +188,7 @@ export const relocateIntegration = async (options: {
           log: options.log,
           phase: "combined",
           session,
+          ...(options.onPhase ? { onPhase: options.onPhase } : {}),
           repair: async () => undefined,
         }),
     );

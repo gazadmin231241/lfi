@@ -35,6 +35,23 @@ const buckets = (
 });
 
 const usageReaderByAgent: Record<AgentProvider, UsageReader> = {
+  agy: {
+    label: "result",
+    accrual: "last",
+    read: (event, type) => {
+      if (type !== "result") return undefined;
+      const reported = jsonRecord(jsonRecord(event.result)?.usage);
+      if (!reported) return undefined;
+      const input = numberField(reported, "input_tokens");
+      const cacheRead = numberField(reported, "cache_read_tokens");
+      return {
+        uncachedInput: input === undefined ? undefined : Math.max(0, input - (cacheRead ?? 0)),
+        cacheRead,
+        cacheWrite: undefined,
+        output: numberField(reported, "output_tokens"),
+      };
+    },
+  },
   // Claude Code emits one `result` event per invocation carrying the session's
   // cumulative totals, so a second one would restate them, not add to them.
   // Its `input_tokens` already excludes both cache buckets.

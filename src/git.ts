@@ -104,6 +104,8 @@ const runWorktreeSetup = async (options: {
   setupCommand: string;
   gitDirectory: string;
   isolationProvider: IsolationProvider;
+  onStdoutLine?: (line: string) => void;
+  onStderrLine?: (line: string) => void;
 }): Promise<void> => {
   if (!options.setupCommand) return;
   const setup = await runProjectCommand({
@@ -111,6 +113,8 @@ const runWorktreeSetup = async (options: {
     cwd: options.path,
     gitDirectory: options.gitDirectory,
     isolationProvider: options.isolationProvider,
+    ...(options.onStdoutLine ? { onStdoutLine: options.onStdoutLine } : {}),
+    ...(options.onStderrLine ? { onStderrLine: options.onStderrLine } : {}),
   });
   if (setup.exitCode !== 0) {
     throw new Error(
@@ -183,6 +187,8 @@ export const createIntegrationWorktree = async (options: {
   setupCommand: string;
   gitDirectory: string;
   isolationProvider: IsolationProvider;
+  onStdoutLine?: (line: string) => void;
+  onStderrLine?: (line: string) => void;
 }): Promise<{ path: string; branch: string }> => {
   const path = join(options.worktreesRoot, `integration-${options.runId}`);
   const branch = `lfi/integration-${options.runId}`;
@@ -202,6 +208,8 @@ export const createIntegrationWorktree = async (options: {
     setupCommand: options.setupCommand,
     gitDirectory: options.gitDirectory,
     isolationProvider: options.isolationProvider,
+    ...(options.onStdoutLine ? { onStdoutLine: options.onStdoutLine } : {}),
+    ...(options.onStderrLine ? { onStderrLine: options.onStderrLine } : {}),
   });
   return { path, branch };
 };

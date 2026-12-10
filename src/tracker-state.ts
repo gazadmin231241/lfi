@@ -44,7 +44,7 @@ export const trackerDisplayState = (
   if (active.has(document.id)) return "running";
   return document.blockedBy.some(
     (id) =>
-      tracker.tasks.find((candidate) => candidate.id === id)?.status !==
+      tracker.documents.find((candidate) => candidate.id === id)?.status !==
       "completed",
   )
     ? "blocked"

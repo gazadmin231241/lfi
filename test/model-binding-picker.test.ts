@@ -25,6 +25,7 @@ import {
   renderPickerView,
   resolveBindingInheritance,
   runModelBindingPicker,
+  type AgentModelCatalog,
   type ModelBindings,
   type PickerKeyInput,
   type PickerState,
@@ -420,6 +421,7 @@ test("curated models are indexed by route for dsh, while pi and dsh without rout
     "sonnet",
     "fable",
     "haiku",
+    "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
     "claude-fable-5",
@@ -1368,6 +1370,63 @@ test("re-entering the model view starts with an empty search", () => {
   assert.equal(state.modelFilter, undefined);
 });
 
+test("the picker can bind any model from the Antigravity catalog", async () => {
+  const availability = { codex: false, claude: false, pi: false, dsh: false, agy: true };
+  const catalog = await prefetchAgentModels({
+    availability,
+    runner: async (command, args) => {
+      assert.equal(command, "agy");
+      assert.deepEqual(args, ["models"]);
+      return {
+        exitCode: 0,
+        stdout: "gemini-4-neon-low\tGemini 4 Neon (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+        stderr: "",
+      };
+    },
+  });
+  let state: PickerState = { ...createInitialPickerState({}, availability), modelsByAgent: catalog.models };
+  const press = (name: string) => {
+    state = nextState(state, { name });
+  };
+  press("return");
+  press("up");
+  press("return");
+  assert.match(renderPickerView(state), /gemini-4-neon-low/u);
+  assert.match(renderPickerView(state), /claude-opus-5-5-high/u);
+  press("down");
+  press("return");
+  press("return");
+  assert.equal(state.bindings.DEFAULT, "agy:claude-opus-5-5-high:high");
+});
+
+test("Esc cancels an Antigravity selection while its catalog is loading", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let rendered = "";
+  output.on("data", (chunk: Buffer) => { rendered += chunk.toString(); });
+  let finishCatalog: (catalog: AgentModelCatalog) => void = () => {};
+  const catalog = new Promise<AgentModelCatalog>((resolve) => { finishCatalog = resolve; });
+  const picker = runModelBindingPicker({
+    initialBindings: {},
+    language: "en",
+    availability: { agy: true },
+    preloadedModels: catalog,
+    input,
+    output,
+  });
+  const press = (name: string) => input.emit("keypress", "", { name });
+  press("return");
+  press("up");
+  press("return");
+  press("escape");
+  finishCatalog({ models: { agy: ["gemini-4-neon-low"] }, errors: {} });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const visibleScreen = rendered.slice(rendered.lastIndexOf("\x1b[0J") + 4);
+  input.emit("keypress", "", { name: "c", ctrl: true });
+  assert.equal(await settledBindings(picker), null);
+  assert.match(visibleScreen, /^LFI model bindings/u);
+});
+
 test("prefetchAgentModels returns the pi catalog and never rejects", async () => {
   const okRunner = async () => ({
     exitCode: 0,
@@ -1389,14 +1448,74 @@ test("prefetchAgentModels returns the pi catalog and never rejects", async () =>
   assert.match(failed.errors.pi ?? "", /CLI pi не найден/u);
 });
 
-test("prefetchAgentModels skips pi and dsh when their CLIs are absent", async () => {
+test("the picker uses the Codex catalog to bind integration and review models", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let rendered = "";
+  output.on("data", (chunk: Buffer) => { rendered += chunk.toString(); });
+  const calls: string[][] = [];
+  const picker = runModelBindingPicker({
+    initialBindings: {},
+    language: "en",
+    availability: { codex: true, pi: false, dsh: false },
+    commandRunner: async (command, args) => {
+      calls.push([command, ...args]);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ models: [
+          { slug: "gpt-6.2-sol", visibility: "list" },
+          { slug: "gpt-6.2-sol", visibility: "list" },
+          { slug: "hidden-model", visibility: "hide" },
+        ] }),
+        stderr: "",
+      };
+    },
+    input,
+    output,
+  });
+  const press = (name: string) => input.emit("keypress", "", { name });
+  for (let i = 0; i < BINDING_KEYS.indexOf("merger"); i++) press("down");
+  for (const _binding of ["merger", "reviewer"]) {
+    press("return");
+    press("down"); // Codex, below the inherited option.
+    press("return");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    press("return"); // First model from the installed catalog.
+    press("down");
+    press("down");
+    press("return"); // high
+    press("down");
+  }
+  press("down"); // Skip verifier.
+  press("return");
+
+  const bindings = await settledBindings(picker);
+  assert.equal(bindings?.merger, "codex:gpt-6.2-sol:high");
+  assert.equal(bindings?.reviewer, "codex:gpt-6.2-sol:high");
+  assert.deepEqual(calls, [["codex", "debug", "models", "--bundled"]]);
+  assert.match(rendered, /codex \(1 models\)/u);
+  assert.doesNotMatch(rendered, /hidden-model/u);
+});
+
+test("the Codex picker falls back when the installed CLI cannot supply a catalog", async () => {
+  for (const [exitCode, stdout] of [[1, ""], [0, "not JSON"], [0, '{"models":[]}']] as const) {
+    const catalog = await prefetchAgentModels({
+      availability: { codex: true, pi: false, dsh: false },
+      runner: async () => ({ exitCode, stdout, stderr: "" }),
+    });
+    assert.deepEqual(catalog, { models: {}, errors: {} });
+    assert.deepEqual(getCuratedModels("codex", catalog.models), getCuratedModels("codex"));
+  }
+});
+
+test("prefetchAgentModels skips catalog commands when their CLIs are absent", async () => {
   let calls = 0;
   const runner = async () => {
     calls++;
     return { exitCode: 0, stdout: "", stderr: "" };
   };
   const catalog = await prefetchAgentModels({
-    availability: { pi: false, dsh: false },
+    availability: { codex: false, pi: false, dsh: false },
     runner: runner as any,
   });
   assert.deepEqual(catalog, { models: {}, errors: {} });

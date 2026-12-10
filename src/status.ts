@@ -69,7 +69,7 @@ export const formatLocalStatus = (
             )} ${task.blockedBy
               .filter(
                 (id) =>
-                  tracker.tasks.find((item) => item.id === id)?.status !==
+                  tracker.documents.find((item) => item.id === id)?.status !==
                   "completed",
               )
               .join(", ")}`

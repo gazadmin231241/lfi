@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { dshProfileName } from "./agent-provider.js";
 import { configuredAgents, DEFAULT_CONFIG, type LfiConfig } from "./config.js";
 import { DSH_VERSION, dshProfileStatus, dshVersion } from "./dsh-profile.js";
+import { resolveIsolationMechanism } from "./isolation-mechanism.js";
 import { runCommand } from "./process.js";
 import { localize, type Language } from "./i18n.js";
 import { skillRootPath } from "./skills.js";
@@ -40,6 +41,12 @@ const commandDetail = (
         "bwrap is missing; install bubblewrap or set ISOLATION_PROVIDER=none",
         "bwrap отсутствует; установите bubblewrap или задайте ISOLATION_PROVIDER=none",
       )
+  : command === "sandbox-exec"
+    ? localize(
+        language,
+        "sandbox-exec cannot apply a profile; set ISOLATION_PROVIDER=none only inside a disposable environment",
+        "sandbox-exec не применяет профиль; задавайте ISOLATION_PROVIDER=none только в одноразовой среде",
+      )
   : localize(
       language,
       `${command} is unavailable or its check failed`,
@@ -70,6 +77,7 @@ export const runDoctor = async (
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<DoctorCheck[]> => {
   const agents = configuredAgents(config);
+  const mechanism = resolveIsolationMechanism(config.ISOLATION_PROVIDER);
   const commands: Array<readonly [string, readonly string[], string?]> = [
     ["git", ["--version"]],
     ["gh", ["auth", "status"]],
@@ -79,8 +87,19 @@ export const runDoctor = async (
     ...(agents.has("pi") ? [["which", ["pi"], "pi"] as const] : []),
     ...(agents.has("claude") ? [["which", ["claude"], "claude"] as const] : []),
     ...(agents.has("dsh") ? [["which", ["dsh"], "dsh"] as const] : []),
-    ...(config.ISOLATION_PROVIDER === "local"
+    ...(agents.has("agy") ? [["agy", ["--version"], "agy"] as const] : []),
+    // The lighter provider is one boundary built by two mechanisms, so the check
+    // follows the platform rather than the configured value: bubblewrap answers
+    // for itself, and Seatbelt is asked to apply a trivial profile, which proves
+    // it works rather than merely that the executable is present.
+    ...(mechanism === "bubblewrap"
       ? [["bwrap", ["--version"]] as const]
+      : []),
+    ...(mechanism === "seatbelt"
+      ? [[
+          "sandbox-exec",
+          ["-p", "(version 1)(allow default)", "--", "/usr/bin/true"],
+        ] as const]
       : []),
   ];
   const commandChecks = await Promise.all(

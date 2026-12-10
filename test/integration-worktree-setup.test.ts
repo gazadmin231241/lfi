@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -47,7 +47,9 @@ test("integration worktree runs the configured setup command", async () => {
     });
     assert.equal(
       (await readFile(marker, "utf8")).trim(),
-      integration.path,
+      // The shell reports the directory it resolved, and on macOS a temporary
+      // directory reaches it through the /private firmlink.
+      await realpath(integration.path),
       "setup must run inside the integration worktree",
     );
     await access(`${integration.path}.setup-complete`);

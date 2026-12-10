@@ -31,17 +31,20 @@ export const featureDocuments = (
 ];
 
 /**
- * Whether a feature is complete: it has tasks, and every one of them is closed.
- * A specification whose tasks are not cut yet is not complete.
+ * Whether a feature is complete: it has tasks, and every document filed under
+ * its specification is closed. A specification whose tasks are not cut yet is
+ * not complete, and neither is one whose tasks are done while a manual check
+ * still waits to be run.
  */
 export const featureIsComplete = (
   documents: readonly TrackerDocument[],
 ): boolean => {
-  const tasks = documents.filter((document) => document.type === "task");
+  const filed = documents.filter((document) => document.type !== "spec");
   return (
-    tasks.length > 0 &&
-    tasks.every(
-      (task) => task.status === "completed" || task.status === "cancelled",
+    filed.some((document) => document.type === "task") &&
+    filed.every(
+      (document) =>
+        document.status === "completed" || document.status === "cancelled",
     )
   );
 };
@@ -72,6 +75,14 @@ export const featureDirectoryName = (
  */
 export const TRACKER_ARCHIVE_DIRECTORY = "archive";
 
+/**
+ * Research notes and reports live inside a feature directory under `research/`
+ * and are supporting material rather than tracker tickets. The walk skips this
+ * directory inside a feature so free-form Markdown files do not break tracker
+ * loading or placement validation.
+ */
+export const TRACKER_RESEARCH_DIRECTORY = "research";
+
 const markdownFilesIn = (
   directory: string,
   entries: readonly Dirent[],
@@ -93,6 +104,19 @@ const nestedMarkdownFiles = async (directory: string): Promise<string[]> => {
   return [...markdownFilesIn(directory, entries), ...nested.flat()];
 };
 
+const featureMarkdownFiles = async (directory: string): Promise<string[]> => {
+  const entries = await readEntries(directory);
+  const nested = await Promise.all(
+    entries
+      .filter(
+        (entry) =>
+          entry.isDirectory() && entry.name !== TRACKER_RESEARCH_DIRECTORY,
+      )
+      .map((entry) => nestedMarkdownFiles(join(directory, entry.name))),
+  );
+  return [...markdownFilesIn(directory, entries), ...nested.flat()];
+};
+
 export const trackerMarkdownFiles = async (
   directory: string,
   recursive = false,
@@ -106,7 +130,7 @@ export const trackerMarkdownFiles = async (
               entry.isDirectory() &&
               entry.name !== TRACKER_ARCHIVE_DIRECTORY,
           )
-          .map((entry) => nestedMarkdownFiles(join(directory, entry.name))),
+          .map((entry) => featureMarkdownFiles(join(directory, entry.name))),
       )
     : [];
   return [...markdownFilesIn(directory, entries), ...nested.flat()].sort();

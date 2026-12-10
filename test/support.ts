@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmod, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -10,6 +11,21 @@ while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 [ "$#" -gt 0 ] && shift
 exec "$@"
 `;
+
+/**
+ * The lighter provider reaches for a different executable on each platform, so a
+ * test that asserts on what the boundary was asked to run installs the recording
+ * stand-in under both names and stays true wherever it runs.
+ */
+export const installFakeIsolation = async (
+  tools: string,
+  callsPath: string,
+): Promise<void> => {
+  for (const name of ["bwrap", "sandbox-exec"]) {
+    await writeFile(join(tools, name), fakeIsolationExecutable(callsPath));
+    await chmod(join(tools, name), 0o755);
+  }
+};
 
 /**
  * Point the skill root at a throwaway tree holding every skill the built-in

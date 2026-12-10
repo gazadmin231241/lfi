@@ -4,6 +4,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -16,6 +17,7 @@ import {
   nextLfiId,
   nextRepositoryLfiId,
   parseTrackerDocument,
+  runnableLocalTasks,
   serializeTrackerDocument,
   type TrackerDocument,
 } from "../src/local-tracker.js";
@@ -25,6 +27,7 @@ import {
 } from "../src/local-relationships.js";
 import { runCommand } from "../src/process.js";
 import { formatLocalStatus } from "../src/status.js";
+import { trackerDisplayState } from "../src/tracker-state.js";
 import {
   loadReconciledLocalTracker,
   reconcileTrackerFilenames,
@@ -306,6 +309,36 @@ test("a feature directory loses its completion mark when open work returns", asy
   assert.deepEqual(await readdir(join(root, ".scratch")), ["[DONE 69-81] task-board"]);
 });
 
+test("an open manual check keeps a feature directory unmarked after its tasks close", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-feature-check-"));
+  const feature = join(root, ".scratch", "task-board");
+  const tasks = join(feature, "issues");
+  await mkdir(tasks, { recursive: true });
+  await writeFile(
+    join(feature, "[SPEC] LFI-69 — task-board.md"),
+    "Type: spec\nBlocked by: None\n\nBoard.\n",
+  );
+  await writeFile(
+    join(tasks, "[DONE] LFI-70 — board-read.md"),
+    "Type: task\nBlocked by: None\nTier: standard\n\nRead.\n",
+  );
+  await writeFile(
+    join(tasks, "[READY] LFI-71 — browser-check-board.md"),
+    "Type: check\nBlocked by: LFI-70\n\nCheck.\n",
+  );
+
+  await loadReconciledLocalTracker(join(root, ".scratch"));
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["task-board"]);
+
+  await rm(join(tasks, "[READY] LFI-71 — browser-check-board.md"));
+  await writeFile(
+    join(tasks, "[DONE] LFI-71 — browser-check-board.md"),
+    "Type: check\nBlocked by: LFI-70\n\nCheck.\n",
+  );
+  await loadReconciledLocalTracker(join(root, ".scratch"));
+  assert.deepEqual(await readdir(join(root, ".scratch")), ["[DONE 69-71] task-board"]);
+});
+
 test("a specification without tasks is never marked complete", async () => {
   const root = await mkdtemp(join(tmpdir(), "lfi-feature-empty-"));
   const feature = join(root, ".scratch", "task-board");
@@ -428,4 +461,71 @@ test("the tracker walk skips the archive at its root but not inside a feature", 
     "Type: task\nBlocked by: None\n\nNested task.\n",
   );
   await assert.rejects(loadLocalTracker(scratch), /invalid tracker document placement/u);
+});
+
+test("the tracker walk skips research directories inside features", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-tracker-research-"));
+  const scratch = join(root, ".scratch");
+  const feature = join(scratch, "feature");
+  await mkdir(join(feature, "issues"), { recursive: true });
+  await mkdir(join(feature, "research", "nested"), { recursive: true });
+  await writeFile(
+    join(feature, "[SPEC] LFI-1 — feature.md"),
+    "Type: spec\nBlocked by: None\n\nFeature.\n",
+  );
+  await writeFile(
+    join(feature, "issues", "[READY] LFI-2 — task.md"),
+    "Type: task\nBlocked by: None\n\nTask.\n",
+  );
+  await writeFile(
+    join(feature, "research", "LFI-2-notes.md"),
+    "# Free-form research report\n",
+  );
+  await writeFile(
+    join(feature, "research", "nested", "appendix.md"),
+    "# Nested appendix\n",
+  );
+
+  const tracker = await loadLocalTracker(scratch);
+  assert.deepEqual(tracker.documents.map((item) => item.id).sort(), ["LFI-1", "LFI-2"]);
+});
+
+test("a decision ticket can block other documents until it is closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-decision-blocker-"));
+  const scratch = join(root, ".scratch");
+  await mkdir(scratch, { recursive: true });
+  const researchPath = join(scratch, "[READY] LFI-1 — research.md");
+  await writeFile(researchPath, "Type: research\nBlocked by: None\n\nInvestigate.\n");
+  await writeFile(
+    join(scratch, "[BLOCKED] LFI-2 — grilling.md"),
+    "Type: grilling\nBlocked by: LFI-1\n\nDecide.\n",
+  );
+  await writeFile(
+    join(scratch, "[BLOCKED] LFI-3 — task.md"),
+    "Type: task\nBlocked by: LFI-1\nTier: standard\n\nBuild.\n",
+  );
+
+  const open = await loadLocalTracker(scratch);
+  const grilling = open.documents.find((item) => item.id === "LFI-2")!;
+  assert.equal(trackerDisplayState(grilling, open, new Set()), "blocked");
+  assert.deepEqual(runnableLocalTasks(open).runnable.map((task) => task.id), []);
+
+  await rename(researchPath, join(scratch, "[DONE] LFI-1 — research.md"));
+  const closed = await loadLocalTracker(scratch);
+  const unblocked = closed.documents.find((item) => item.id === "LFI-2")!;
+  assert.equal(trackerDisplayState(unblocked, closed, new Set()), "ready");
+  assert.deepEqual(runnableLocalTasks(closed).runnable.map((task) => task.id), ["LFI-3"]);
+});
+
+test("a specification cannot be a blocker", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lfi-spec-blocker-"));
+  const scratch = join(root, ".scratch");
+  const feature = join(scratch, "feature");
+  await mkdir(join(feature, "issues"), { recursive: true });
+  await writeFile(join(feature, "[SPEC] LFI-1 — spec.md"), "Type: spec\nBlocked by: None\n\nSpec.\n");
+  await writeFile(
+    join(feature, "issues", "[BLOCKED] LFI-2 — task.md"),
+    "Type: task\nBlocked by: LFI-1\nTier: standard\n\nBuild.\n",
+  );
+  await assert.rejects(loadLocalTracker(scratch), /missing blocker/u);
 });

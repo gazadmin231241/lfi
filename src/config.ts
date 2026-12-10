@@ -134,7 +134,8 @@ const configComments = {
         "days an untouched closed tracker document waits before moving into .scratch/archive; zero keeps everything in place",
       IDLE_TIMEOUT_MINUTES: "silent minutes before an agent is treated as stuck",
       EXCLUDED_TOOLS: "comma-separated tools withheld from agents; honoured by pi, claude and dsh only",
-      ISOLATION_PROVIDER: "local sandboxes execution; none requires a disposable environment",
+      ISOLATION_PROVIDER:
+        "local sandboxes execution, with bubblewrap on Linux and Seatbelt on macOS; none requires a disposable environment",
     },
   },
   ru: {
@@ -170,7 +171,8 @@ const configComments = {
         "дни, которые нетронутый закрытый документ трекера ждёт до переезда в .scratch/archive; ноль оставляет всё на месте",
       IDLE_TIMEOUT_MINUTES: "минуты молчания до признания агента зависшим",
       EXCLUDED_TOOLS: "инструменты через запятую, недоступные агентам; учитывают только pi, claude и dsh",
-      ISOLATION_PROVIDER: "local изолирует выполнение; none требует одноразовой среды",
+      ISOLATION_PROVIDER:
+        "local изолирует выполнение: bubblewrap на Linux, Seatbelt на macOS; none требует одноразовой среды",
     },
   },
 } as const;
