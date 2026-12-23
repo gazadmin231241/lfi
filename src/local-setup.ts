@@ -165,10 +165,11 @@ every other type is non-executable. A missing \`Type:\` line is an error.
 
 A \`Type: check\` document is a manual check sheet: what a person, or an agent
 with a browser, opens and verifies by hand on a running application. Agents
-executing tasks never perform it. Place it in the feature's \`issues/\`
-directory with every task of the feature in \`Blocked by:\`; LFI then renames
-it to \`[READY]\` once the last of those tasks is done, and whoever ran the
-check renames it to \`[DONE]\`.
+executing tasks never perform it. A feature may have one or several check
+sheets in its \`issues/\` directory (a standalone task may have one directly in
+\`.scratch/\`). List in each sheet's \`Blocked by:\` the tasks whose behavior it
+verifies; LFI renames each sheet to \`[READY]\` independently once every task in
+its \`Blocked by:\` is done, and whoever ran the check renames it to \`[DONE]\`.
 
 \`Blocked by:\` lists comma-separated blocking \`LFI-N\` identifiers, or \`None\`
 when there are none. A \`Type: task\` document also has \`Tier: light\`,
@@ -240,9 +241,12 @@ ${TRACKER_CONTRACT_MARKER}
 
 Документ \`Type: check\` — лист ручной проверки: что человек или агент с
 браузером открывает и проверяет руками на запущенном приложении. Агенты,
-исполняющие задачи, его не выполняют. Он лежит в каталоге \`issues/\` функции, а
-в \`Blocked by:\` у него все задачи функции; когда последняя из них закрыта, LFI
-переименовывает его в \`[READY]\`, а тот, кто прошёл проверку, — в \`[DONE]\`.
+исполняющие задачи, его не выполняют. У функции может быть один или несколько
+листов проверки в \`issues/\` (а у отдельной задачи — прямо в \`.scratch/\`). В
+\`Blocked by:\` каждого листа указываются задачи, поведение которых он проверяет;
+LFI переводит каждый лист в \`[READY]\` независимо, как только закрыта последняя
+задача из его \`Blocked by:\`, а тот, кто прошёл проверку, переименовывает его в
+\`[DONE]\`.
 
 \`Blocked by:\` содержит разделённые запятыми идентификаторы блокирующих
 \`LFI-N\` или \`None\`, если их нет. Документ \`Type: task\` также содержит
