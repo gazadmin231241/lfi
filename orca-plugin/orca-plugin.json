@@ -1,0 +1,98 @@
+{
+  "manifestVersion": 2,
+  "id": "lfi-tasks",
+  "name": "LFI Tasks",
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "description": "Локальный трекер задач из .scratch/ в стиле Orca: доска по этапам (Очередь, В работе, На проверке), прогресс подзадач, предпросмотр и открытие .md, смена статуса.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "lfi-tasks-board",
+        "title": "Задачи LFI",
+        "icon": "assets/icon.png",
+        "filenames": [
+          "Задачи LFI",
+          "LFI Tasks"
+        ],
+        "extensions": [
+          ".lfi-tasks"
+        ],
+        "entry": "src/board.ts",
+        "priority": "default",
+        "frame": "isolated"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-tasks",
+        "title": "Задачи LFI: открыть (.scratch)",
+        "when": "global",
+        "replaces": "view.tasks"
+      },
+      {
+        "id": "open-native-tasks",
+        "title": "Задачи LFI: открыть стандартные задачи Orca",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "open-tasks",
+        "key": "Mod+Shift+L",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "lfi-tasks-bar",
+        "text": "Задачи",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "Открыть локальные задачи LFI (.scratch)",
+        "alignment": "left",
+        "command": "open-tasks"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "terminal:read"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
